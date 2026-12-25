@@ -21,6 +21,7 @@
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
 #include "../src/models/qwen4_moe/vision_npu_probe.hpp"
+#include "test_dump_hidden.hpp"
 #endif
 
 #include <cstring>
@@ -1633,6 +1634,10 @@ static void test_cli_flag_parsing(const char* argv0) {
     }
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv + "--host localhost", 1, nullptr, "WARNING: binding");
+    // dump-hidden CLI flag validation (usage exit code 2 before model load).
+    expect("dump-hidden /no/such/model --prompt hi --output /tmp/out --tap-dtype fp16", 2, "invalid --tap-dtype", nullptr);
+    expect("dump-hidden /no/such/model --prompt hi --output /tmp/out --fp8-tc 2", 2, "invalid --fp8-tc", nullptr);
+    expect("generate /no/such/model --prompt hi --parity-decode", 2, "only valid for dump-hidden", nullptr);
     expect(srv + "--host 127.0.0.2", 1, nullptr, "WARNING: binding");
     expect(srv + "--host ::1", 2, "IPv6 is not supported", nullptr);
     expect(srv + "--host 256.0.0.1", 2, "invalid --host", nullptr);
@@ -1712,6 +1717,7 @@ int main(int argc, char** argv) {
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
+    extensa::tests::test_dump_hidden_cpu();
 #endif
 
     if (cpu_only) {

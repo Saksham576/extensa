@@ -155,6 +155,238 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     return true;
 }
 
+bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
+                                            uint32_t count,
+                                            const HiddenDumpRequest& req,
+                                            HiddenDumpOutput& out,
+                                            std::string& err,
+                                            CancelCheck cancel,
+                                            bool* out_cancelled) {
+    using S = Qwen4A3BShape;
+    if (out_cancelled) *out_cancelled = false;
+    auto check_cancelled = [&]() -> bool {
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (check_cancelled()) return false;
+    if (count == 0u) {
+        err = "dump-hidden requires non-empty token sequence";
+        return false;
+    }
+    if (static_cast<uint64_t>(pos_) + count > static_cast<uint64_t>(max_ctx_)) {
+        err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
+        return false;
+    }
+    if (req.tap_layers.empty() || req.tap_layers.size() > kHiddenShardMaxTaps) {
+        err = "dump-hidden tap_layers count out of range (1.." + std::to_string(kHiddenShardMaxTaps) + ")";
+        return false;
+    }
+    for (size_t i = 0; i < req.tap_layers.size(); ++i) {
+        if (req.tap_layers[i] + 1u >= S::kNumLayers) {
+            err = "dump-hidden tap layer " + std::to_string(req.tap_layers[i]) +
+                  " out of range (must be < " + std::to_string(S::kNumLayers - 1u) + ")";
+            return false;
+        }
+        for (size_t j = i + 1u; j < req.tap_layers.size(); ++j) {
+            if (req.tap_layers[i] == req.tap_layers[j]) {
+                err = "dump-hidden duplicate tap layer " + std::to_string(req.tap_layers[i]);
+                return false;
+            }
+        }
+    }
+    if (req.tap_span_start > count) {
+        err = "dump-hidden tap_span_start exceeds sequence length";
+        return false;
+    }
+    for (size_t i = 0; i < req.scored_positions.size(); ++i) {
+        if (req.scored_positions[i] >= count) {
+            err = "dump-hidden scored position out of bounds";
+            return false;
+        }
+        if (i > 0u && req.scored_positions[i] <= req.scored_positions[i - 1u]) {
+            err = "dump-hidden scored_positions must be strictly increasing";
+            return false;
+        }
+    }
+    // MANDATORY numerics guard (Trap 1): NEVER allow W4A4 FP4-TC MoE prefill in dump-hidden!
+    if (!req.parity_decode_b8) {
+        if (ops::prefill_fp4_tc_enabled()) {
+            err = "dump-hidden forbids W4A4 FP4-TC MoE prefill (set EXTENSA_PREFILL_FP4_TC=0)";
+            return false;
+        }
+        deterministic_prefill_ = true;
+    }
+
+    const uint32_t num_taps = static_cast<uint32_t>(req.tap_layers.size());
+    const uint32_t tap_span_len = count - req.tap_span_start;
+    const uint32_t num_scored = static_cast<uint32_t>(req.scored_positions.size());
+
+    out = HiddenDumpOutput{};
+    out.seq_len = count;
+    out.tap_span_start = req.tap_span_start;
+    out.tap_span_len = tap_span_len;
+    out.num_taps = num_taps;
+    out.num_scored = num_scored;
+    out.hidden_size = S::kHiddenSize;
+    out.tap_fp8 = req.tap_fp8;
+    const size_t tap_elems = static_cast<size_t>(tap_span_len) * num_taps * S::kHiddenSize;
+    if (req.tap_fp8) {
+        out.taps_fp8.assign(tap_elems, 0u);
+        out.tap_scales.assign(static_cast<size_t>(tap_span_len) * num_taps, 0.0f);
+    } else {
+        out.taps_bf16.assign(tap_elems, 0u);
+    }
+    out.final_hidden_bf16.assign(static_cast<size_t>(num_scored) * S::kHiddenSize, 0u);
+
+    HiddenDumpChunkSink base_sink{};
+    base_sink.tap_layers = req.tap_layers.data();
+    base_sink.num_taps = num_taps;
+    base_sink.seq_offset = 0u;
+    base_sink.tap_span_start = req.tap_span_start;
+    base_sink.tap_span_len = tap_span_len;
+    base_sink.tap_fp8 = req.tap_fp8;
+    base_sink.dst_taps_bf16 = req.tap_fp8 ? nullptr : out.taps_bf16.data();
+    base_sink.dst_taps_fp8 = req.tap_fp8 ? out.taps_fp8.data() : nullptr;
+    base_sink.dst_tap_scales = req.tap_fp8 ? out.tap_scales.data() : nullptr;
+    base_sink.scored_positions = req.scored_positions.empty() ? nullptr : req.scored_positions.data();
+    base_sink.total_scored = num_scored;
+    base_sink.dst_final_hidden_bf16 = out.final_hidden_bf16.empty() ? nullptr : out.final_hidden_bf16.data();
+
+    if (req.parity_decode_b8) {
+        if (!flush_deferred_borrowed_slots(err)) return false;
+        constexpr uint32_t kParityChunk = 8u;
+        uint32_t off = 0u;
+        while (off < count) {
+            if (check_cancelled()) return false;
+            const uint32_t c = std::min<uint32_t>(kParityChunk, count - off);
+            HiddenDumpChunkSink sub = base_sink.sub_slice(off);
+            if (!forward_chunk(token_ids + off, c, /*compute_last_logits=*/false, err,
+                               false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                               nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
+                return false;
+            }
+            off += c;
+        }
+        return true;
+    }
+
+    constexpr uint32_t gpu_prefill_min = 96u;
+    const bool all_vram_prefill_ok =
+        (w_->pinned_experts.host_base() == nullptr &&
+         active_expert_slots_ > S::kTotalExperts &&
+         free_slot_cursor_ >= S::kTotalExperts);
+    if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) &&
+        active_expert_slots_ >= 320u) {
+        const uint32_t max_mega_cap = read_prefill_max_batch_env();
+        const float env_cpu_share = read_prefill_cpu_share_env();
+        const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
+        const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
+        uint32_t off = 0u;
+        while (off < count) {
+            if (check_cancelled()) {
+                std::string ferr;
+                (void) flush_deferred_borrowed_slots(ferr);
+                return false;
+            }
+            const uint32_t rem = count - off;
+            const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u);
+            const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
+                rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
+                static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes,
+                w_->pinned_experts.host_base() == nullptr, deterministic_prefill_);
+            const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
+            const bool is_last = (off + chunk == count);
+            const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
+            if (plan.mega_batch >= gpu_prefill_min && chunk >= gpu_prefill_min) {
+                HiddenDumpChunkSink sub = base_sink.sub_slice(off);
+                if (!forward_prefill_gpu(token_ids + off, chunk, /*compute_last_logits=*/false, err,
+                                         cancel, out_cancelled, nullptr, nullptr, 0u, nullptr,
+                                         /*defer_restore=*/next_uses_gpu_pf, &sub)) {
+                    return false;
+                }
+            } else {
+                // <96-token tail or tiny-VRAM fallback: flush deferred slots and capture every tail token via forward_chunk!
+                if (!flush_deferred_borrowed_slots(err)) return false;
+                uint32_t sub_off = 0u;
+                while (sub_off < chunk) {
+                    if (check_cancelled()) return false;
+                    const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, chunk - sub_off);
+                    HiddenDumpChunkSink sub = base_sink.sub_slice(off + sub_off);
+                    if (!forward_chunk(token_ids + off + sub_off, c, /*compute_last_logits=*/false, err,
+                                       false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                                       nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
+                        return false;
+                    }
+                    sub_off += c;
+                }
+            }
+            off += chunk;
+        }
+        return true;
+    }
+
+    if (!flush_deferred_borrowed_slots(err)) return false;
+    uint32_t off = 0u;
+    while (off < count) {
+        if (check_cancelled()) return false;
+        const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, count - off);
+        HiddenDumpChunkSink sub = base_sink.sub_slice(off);
+        if (!forward_chunk(token_ids + off, c, /*compute_last_logits=*/false, err,
+                           false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                           nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
+            return false;
+        }
+        off += c;
+    }
+    return true;
+}
+
+bool Qwen4Engine::dump_dequant_lm_head_bf16(const std::string& out_path, std::string& err) {
+    if (!w_ || w_->lm_head.rows == 0u || w_->lm_head.cols == 0u) {
+        err = "dump_dequant_lm_head_bf16: lm_head not loaded";
+        return false;
+    }
+    constexpr uint32_t kRowChunk = 4096u;
+    const uint32_t cols = w_->lm_head.cols;
+    const uint32_t chunk_rows = std::min<uint32_t>(kRowChunk, w_->lm_head.rows);
+    const size_t chunk_bytes = static_cast<size_t>(chunk_rows) * cols * sizeof(uint16_t);
+    VramArena tmp_vram;
+    if (!tmp_vram.init(chunk_bytes + 4096ull, err)) return false;
+    auto* d_bf16 = static_cast<uint16_t*>(tmp_vram.alloc(chunk_bytes, 256));
+    std::vector<uint16_t> h_bf16(static_cast<size_t>(chunk_rows) * cols);
+
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        err = "dump_dequant_lm_head_bf16: cannot open " + out_path;
+        return false;
+    }
+    for (uint32_t r0 = 0u; r0 < w_->lm_head.rows; r0 += chunk_rows) {
+        const uint32_t nr = std::min<uint32_t>(chunk_rows, w_->lm_head.rows - r0);
+        if (!ops::dequant_q6_rows_to_bf16(w_->lm_head, r0, nr, d_bf16, stream_, err)) return false;
+        const size_t nbytes = static_cast<size_t>(nr) * cols * sizeof(uint16_t);
+        if (!cuda_copy_d2h_async(h_bf16.data(), d_bf16, nbytes, stream_, err) ||
+            !cuda_stream_sync(stream_, err)) {
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(h_bf16.data()), static_cast<std::streamsize>(nbytes));
+        if (!ofs) {
+            err = "dump_dequant_lm_head_bf16: write failed on " + out_path;
+            return false;
+        }
+    }
+    ofs.flush();
+    if (!ofs) {
+        err = "dump_dequant_lm_head_bf16: flush failed on " + out_path;
+        return false;
+    }
+    return true;
+}
+
 void Qwen4Engine::begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t hint) {
     if (ids.size() > 8192) {
         live_lcp_ = history_tokens_.empty() ? -1 : static_cast<int32_t>(

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cuda_bf16.h>
 #include <mutex>
 #include <vector>
 
@@ -3139,6 +3140,162 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
     return true;
 }
 
+namespace {
 
+__global__ void dequant_q6_bp_rows_to_bf16_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
+                                                  const Q6Lo2Block1024Pod* __restrict__ p1_base,
+                                                  const float* __restrict__ row_scales,
+                                                  uint16_t* __restrict__ dst_bf16,
+                                                  uint32_t row_start,
+                                                  uint32_t num_rows,
+                                                  uint32_t cols) {
+    const uint32_t n16 = cols >> 4;
+    const uint32_t nblk = cols >> 10;
+    const size_t total_16 = static_cast<size_t>(num_rows) * n16;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_16) return;
+
+    const uint32_t local_row = static_cast<uint32_t>(idx / n16);
+    const uint32_t row = row_start + local_row;
+    const uint32_t c16 = static_cast<uint32_t>(idx - static_cast<size_t>(local_row) * n16);
+    const uint32_t blk = c16 >> 6;
+    const uint32_t chk = c16 & 63u;
+    const size_t bidx = static_cast<size_t>(row) * nblk + blk;
+    const Q6ScreenBlock1024Pod* bp0 = p0_base + bidx;
+    const Q6Lo2Block1024Pod* bp1 = p1_base + bidx;
+
+    const float sc = row_scales[row] * ue4m3_to_f32(bp0->gs[chk >> 1]);
+    const uint2 hi4 = bp0->hi4[chk];
+    const uint32_t p = chk >> 3;
+    const uint32_t half = (chk >> 2) & 1u;
+    const uint32_t c = chk & 3u;
+    const uint2 lo2_pair = bp1->lo2_pair[p * 4u + c];
+    const uint32_t lo2_w = half ? lo2_pair.y : lo2_pair.x;
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+    auto pack8 = [&](uint32_t hi4_w, uint32_t lo_base, uint32_t* o32) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t ue = (((hi4_w >> (j * 4u)) & 0xFu) << 2) | ((lo2_w >> (lo_base + j * 2u)) & 3u);
+            const uint32_t uo = (((hi4_w >> (16u + j * 4u)) & 0xFu) << 2) | ((lo2_w >> (16u + lo_base + j * 2u)) & 3u);
+            const int q0 = static_cast<int>(ue) - 32;
+            const int q1 = static_cast<int>(uo) - 32;
+            const __nv_bfloat162 b = __floats2bfloat162_rn(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc);
+            o32[j] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+    };
+    pack8(hi4.x, 0u, o32_0);
+    pack8(hi4.y, 8u, o32_1);
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
+}
+
+__global__ void dequant_q6_std_rows_to_bf16_kernel(const uint8_t* __restrict__ src_blocks,
+                                                   const float* __restrict__ row_scales,
+                                                   uint16_t* __restrict__ dst_bf16,
+                                                   uint32_t row_start,
+                                                   uint32_t num_rows,
+                                                   uint32_t cols) {
+    const uint32_t n16 = cols >> 4;
+    const uint32_t nblk = cols >> 10;
+    const size_t total_16 = static_cast<size_t>(num_rows) * n16;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_16) return;
+
+    const uint32_t local_row = static_cast<uint32_t>(idx / n16);
+    const uint32_t row = row_start + local_row;
+    const uint32_t c16 = static_cast<uint32_t>(idx - static_cast<size_t>(local_row) * n16);
+    const uint32_t blk = c16 >> 6;
+    const uint32_t chk = c16 & 63u;
+    const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
+        src_blocks + (static_cast<size_t>(row) * nblk + blk) * sizeof(Q6Block1024Pod));
+
+    const float sc = row_scales[row] * ue4m3_to_f32(bp->gs[chk >> 1]);
+    const uint2 lo = bp->lo[chk];
+    const uint32_t p = chk >> 3;
+    const uint32_t half = (chk >> 2) & 1u;
+    const uint32_t c = chk & 3u;
+    const uint2 hp = bp->hi_pair[p * 4u + c];
+    const uint32_t hi = half ? hp.y : hp.x;
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+    auto pack8 = [&](uint32_t lo_w, uint32_t hi_shift, uint32_t* o32) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t e_lo = (lo_w >> (j * 4u)) & 0xFu;
+            const uint32_t o_lo = (lo_w >> (16u + j * 4u)) & 0xFu;
+            const uint32_t e_hi = (hi >> (hi_shift + j * 2u)) & 3u;
+            const uint32_t o_hi = (hi >> (16u + hi_shift + j * 2u)) & 3u;
+            const int q0 = static_cast<int>(e_lo | (e_hi << 4)) - 32;
+            const int q1 = static_cast<int>(o_lo | (o_hi << 4)) - 32;
+            const __nv_bfloat162 b = __floats2bfloat162_rn(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc);
+            o32[j] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+    };
+    pack8(lo.x, 0u, o32_0);
+    pack8(lo.y, 8u, o32_1);
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
+}
+
+}  // namespace
+
+bool dequant_q6_rows_to_bf16(const Q6Matrix& w,
+                             uint32_t row_start,
+                             uint32_t num_rows,
+                             uint16_t* dst_bf16_dev,
+                             void* stream,
+                             std::string& err) {
+    if (num_rows == 0u || w.cols == 0u) return true;
+    if (row_start > w.rows || num_rows > w.rows - row_start || !dst_bf16_dev) {
+        err = "dequant_q6_rows_to_bf16: invalid row slice";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.bf16_ref != nullptr) {
+        const size_t off = static_cast<size_t>(row_start) * w.cols;
+        const size_t nbytes = static_cast<size_t>(num_rows) * w.cols * sizeof(uint16_t);
+        const cudaError_t ce = cudaMemcpyAsync(dst_bf16_dev, w.bf16_ref + off, nbytes, cudaMemcpyDeviceToDevice, cs);
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_q6_rows_to_bf16(bf16_ref): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    if (w.is_nvfp4() || (w.cols & 1023u) != 0u || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "dequant_q6_rows_to_bf16 requires Q6_32 weights with cols % 1024 == 0";
+        return false;
+    }
+    const size_t total_16 = static_cast<size_t>(num_rows) * (w.cols >> 4);
+    const uint32_t grid = static_cast<uint32_t>((total_16 + 255ull) / 256ull);
+    uint32_t total_rows = 0u;
+    if (lookup_q6_bitplane(w, total_rows)) {
+        const uint32_t nblk = w.cols >> 10;
+        const auto* p0 = reinterpret_cast<const Q6ScreenBlock1024Pod*>(w.blocks);
+        const auto* p1 = reinterpret_cast<const Q6Lo2Block1024Pod*>(
+            w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
+        dequant_q6_bp_rows_to_bf16_kernel<<<grid, 256u, 0, cs>>>(
+            p0, p1, w.row_scales, dst_bf16_dev, row_start, num_rows, w.cols);
+    } else {
+        dequant_q6_std_rows_to_bf16_kernel<<<grid, 256u, 0, cs>>>(
+            w.blocks, w.row_scales, dst_bf16_dev, row_start, num_rows, w.cols);
+    }
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_q6_rows_to_bf16 launch: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
 
 }  // namespace extensa::ops

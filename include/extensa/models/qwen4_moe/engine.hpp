@@ -5,6 +5,7 @@
 #include "extensa/core/sampling.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/hidden_dump.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
@@ -557,6 +558,22 @@ public:
                        CancelCheck cancel = {},
                        bool* out_cancelled = nullptr);
 
+    // Offline DFlash2 training / Step-0 decode-parity hidden-state dump:
+    // Captures exact NVFP4+Q6_32(+LoRA) target layer taps (attn_hc mixed input entering layer l+1)
+    // and final post-final_hc_mixer hidden states for scored positions across multi-chunk prefill
+    // (handling <96-token tails cleanly) or forward_chunk(B<=8) parity-decode mode.
+    // Enforces W4A16 prefill (EXTENSA_PREFILL_FP4_TC=0) and deterministic prefill.
+    bool forward_batch_dump_hidden(const int32_t* token_ids,
+                                   uint32_t count,
+                                   const HiddenDumpRequest& req,
+                                   HiddenDumpOutput& out,
+                                   std::string& err,
+                                   CancelCheck cancel = {},
+                                   bool* out_cancelled = nullptr);
+
+    // Export the exact served Q6_32 lm_head matrix dequantized to row-major BF16 [vocab_size, hidden_size].
+    bool dump_dequant_lm_head_bf16(const std::string& out_path, std::string& err);
+
     // Smart prefix-cached prefill for multi-turn chat servers:
     // Reuses live engine state on exact continuation or restores system-prompt / turn RAM checkpoints,
     // returning how many prefix tokens were skipped (`out_cached_tokens`).
@@ -764,7 +781,8 @@ private:
                        uint32_t* vision_cursor = nullptr,
                        uint32_t vision_emb_count = 0u,
                        const int32_t* d_mrope_pos3d_all = nullptr,
-                       TreeSpecDesc tree = {});
+                       TreeSpecDesc tree = {},
+                       const HiddenDumpChunkSink* dump_sink = nullptr);
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
@@ -775,7 +793,8 @@ private:
                              uint32_t* vision_cursor = nullptr,
                              uint32_t vision_emb_count = 0u,
                              const int32_t* d_mrope_pos3d_all = nullptr,
-                             bool defer_restore = false);
+                             bool defer_restore = false,
+                             const HiddenDumpChunkSink* dump_sink = nullptr);
     // forward_prefill_gpu body; the public wrapper flushes deferred borrowed slots on every failed exit.
     bool forward_prefill_gpu_impl(const int32_t* token_ids,
                                   uint32_t batch,
@@ -787,7 +806,8 @@ private:
                                   uint32_t* vision_cursor,
                                   uint32_t vision_emb_count,
                                   const int32_t* d_mrope_pos3d_all,
-                                  bool defer_restore);
+                                  bool defer_restore,
+                                  const HiddenDumpChunkSink* dump_sink = nullptr);
     // Expert slots that would remain active after ensure_kv_pages(needed_tokens) carves new VRAM KV pages
     // (simulates the VRAM page branch only; idx_scores growth is re-checked after the real allocation).
     uint32_t estimate_active_slots_after_kv(uint32_t needed_tokens) const;

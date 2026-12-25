@@ -567,4 +567,13 @@ bool ensure_sm61_q8_scratch(std::string& err);
 void release_sm61_q8_scratch();
 void reset_sm61_q8_scratch_state(bool free_device_mem = false);
 
+// Dequantize a row slice [row_start, row_start + num_rows) of a Q6Matrix (standard, bitplane-repacked,
+// or bf16_ref) to BF16 [num_rows, w.cols] on device.
+bool dequant_q6_rows_to_bf16(const Q6Matrix& w,
+                             uint32_t row_start,
+                             uint32_t num_rows,
+                             uint16_t* dst_bf16_dev,
+                             void* stream,
+                             std::string& err);
+
 }  // namespace extensa::ops

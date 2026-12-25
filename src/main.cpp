@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -171,6 +172,9 @@ void print_usage() {
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
+        "  extensa dump-hidden <model_dir> (--input PATH | --prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --output DIR\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--shard-tokens N]\n"
+        "                      [--layers 19,23,27,31,35] [--tap-dtype fp8|bf16] [--fp8-tc 1|0] [--parity-decode] [--dump-lm-head FILE.bf16]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
@@ -272,6 +276,8 @@ bool cli_flag_takes_value(std::string_view a) {
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
+        "--model", "--input", "--tokens-jsonl", "--output", "--out-dir", "--shard-tokens", "--layers", "--tap-dtype",
+        "--fp8-tc", "--dump-lm-head",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -1119,6 +1125,453 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     return 0;
 }
 
+std::string json_escape_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+bool parse_layers_csv(std::string_view csv, std::vector<uint32_t>& out, std::string& err) {
+    out.clear();
+    if (csv.empty()) {
+        err = "empty --layers list";
+        return false;
+    }
+    size_t pos = 0u;
+    while (pos < csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        const std::string_view tok = (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        uint32_t layer_id = 0u;
+        if (!parse_u32_cli(tok, layer_id, 0u, extensa::models::qwen4_moe::Qwen4A3BShape::kNumLayers - 2u)) {
+            err = "invalid layer id in --layers: '" + std::string(tok) + "' (expected integer in 0..38)";
+            return false;
+        }
+        if (std::find(out.begin(), out.end(), layer_id) != out.end()) {
+            err = "duplicate layer id in --layers: " + std::to_string(layer_id);
+            return false;
+        }
+        out.push_back(layer_id);
+        if (out.size() > extensa::models::qwen4_moe::kHiddenShardMaxTaps) {
+            err = "too many layers in --layers (max " +
+                  std::to_string(extensa::models::qwen4_moe::kHiddenShardMaxTaps) + ")";
+            return false;
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1u;
+    }
+    return !out.empty();
+}
+
+struct DumpHiddenInputRecord {
+    uint64_t seq_id{0ull};
+    std::vector<int32_t> token_ids;
+    std::vector<uint8_t> scored_mask;
+    std::vector<uint32_t> scored_positions;
+    uint32_t tap_span_start{0u};
+};
+
+bool load_dump_hidden_jsonl(const std::string& path,
+                            std::vector<DumpHiddenInputRecord>& out,
+                            std::string& err) {
+    out.clear();
+    std::ifstream ifs(path);
+    if (!ifs) {
+        err = "cannot open --input file: " + path;
+        return false;
+    }
+    std::string line;
+    uint64_t line_no = 0ull;
+    while (std::getline(ifs, line)) {
+        ++line_no;
+        size_t first = 0u;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t' || line[first] == '\r' || line[first] == '\n')) {
+            ++first;
+        }
+        if (first == line.size()) continue;
+        const auto parsed = extensa::json::parse(line);
+        if (!parsed.ok || !parsed.value.is_object()) {
+            err = "malformed JSON at " + path + ":" + std::to_string(line_no) + ": " + parsed.error;
+            return false;
+        }
+        const auto& obj = parsed.value;
+        const auto* ids_v = obj.get("input_ids");
+        if (!ids_v) ids_v = obj.get("tokens");
+        if (!ids_v || !ids_v->is_array() || ids_v->as_array().empty()) {
+            err = "missing/empty input_ids array at " + path + ":" + std::to_string(line_no);
+            return false;
+        }
+        DumpHiddenInputRecord rec{};
+        rec.seq_id = obj.get("id") ? static_cast<uint64_t>(std::max<int64_t>(0, obj.get("id")->as_i64(0)))
+                                   : static_cast<uint64_t>(out.size());
+        const auto& ids_arr = ids_v->as_array();
+        rec.token_ids.reserve(ids_arr.size());
+        for (const auto& item : ids_arr) {
+            const int64_t tid = item.as_i64(-1);
+            if (tid < 0 || tid >= static_cast<int64_t>(extensa::models::qwen4_moe::Qwen4A3BShape::kVocabSize)) {
+                err = "token_id out of range at " + path + ":" + std::to_string(line_no);
+                return false;
+            }
+            rec.token_ids.push_back(static_cast<int32_t>(tid));
+        }
+        const uint32_t n = static_cast<uint32_t>(rec.token_ids.size());
+        rec.scored_mask.assign(n, 0u);
+        const auto* mask_v = obj.get("scored_mask");
+        if (!mask_v) mask_v = obj.get("loss_mask");
+        const auto* pos_v = obj.get("scored_positions");
+        if (mask_v && mask_v->is_array()) {
+            const auto& ma = mask_v->as_array();
+            if (ma.size() != n) {
+                err = "scored_mask length mismatch at " + path + ":" + std::to_string(line_no);
+                return false;
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                const bool scored = ma[i].is_bool() ? ma[i].as_bool(false) : (ma[i].as_i64(0) != 0);
+                if (scored) {
+                    rec.scored_mask[i] = 1u;
+                    rec.scored_positions.push_back(i);
+                }
+            }
+        } else if (pos_v && pos_v->is_array()) {
+            for (const auto& item : pos_v->as_array()) {
+                const int64_t p = item.as_i64(-1);
+                if (p < 0 || p >= static_cast<int64_t>(n)) {
+                    err = "scored_positions entry out of bounds at " + path + ":" + std::to_string(line_no);
+                    return false;
+                }
+                rec.scored_mask[static_cast<size_t>(p)] = 1u;
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (rec.scored_mask[i]) rec.scored_positions.push_back(i);
+            }
+        } else if (const auto* pl = obj.get("prompt_len"); pl && pl->is_number()) {
+            const uint32_t start = static_cast<uint32_t>(std::clamp<int64_t>(pl->as_i64(0), 0, n));
+            for (uint32_t i = start; i < n; ++i) {
+                rec.scored_mask[i] = 1u;
+                rec.scored_positions.push_back(i);
+            }
+        } else {
+            rec.scored_mask.assign(n, 1u);
+            rec.scored_positions.resize(n);
+            for (uint32_t i = 0u; i < n; ++i) rec.scored_positions[i] = i;
+        }
+        if (const auto* ts = obj.get("tap_span_start"); ts && ts->is_number()) {
+            const int64_t v = ts->as_i64(0);
+            if (v < 0 || v > static_cast<int64_t>(n)) {
+                err = "tap_span_start out of bounds at " + path + ":" + std::to_string(line_no);
+                return false;
+            }
+            rec.tap_span_start = static_cast<uint32_t>(v);
+        } else {
+            rec.tap_span_start = 0u;
+        }
+        out.push_back(std::move(rec));
+    }
+    if (out.empty()) {
+        err = "--input file contained 0 sequences: " + path;
+        return false;
+    }
+    return true;
+}
+
+int cmd_dump_hidden_qwen4(const std::string& model_dir,
+                          const std::string& lora_dir,
+                          float lora_scale,
+                          bool lora_allow_unapplied,
+                          const std::string& input_jsonl,
+                          const std::string& prompt,
+                          const std::vector<int32_t>& pretokenized_ids,
+                          const std::string& out_dir,
+                          const std::string& dump_lm_head_path,
+                          uint64_t shard_tokens,
+                          const std::vector<uint32_t>& tap_layers,
+                          bool tap_fp8,
+                          bool fp8_tc,
+                          bool parity_decode,
+                          uint32_t ctx_tokens,
+                          bool q4_kv,
+                          bool direct_ple,
+                          uint64_t vram_headroom_mib,
+                          uint32_t ple_cache_mb,
+                          const extensa::ExpertStoreOptions& expert_store) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    // MANDATORY numerics guard (Trap 1): ALWAYS force W4A16 MoE prefill (EXTENSA_PREFILL_FP4_TC=0)
+    // and deterministic prefill (EXTENSA_DETERMINISTIC_PREFILL=1) before engine init or forward!
+    std::string env_warn;
+    if (!enforce_dump_hidden_env(fp8_tc, &env_warn)) {
+        std::fprintf(stderr, "error: failed to enforce dump-hidden environment guards\n");
+        return 1;
+    }
+    if (!env_warn.empty()) {
+        std::fprintf(stderr, "[extensa] WARNING: %s\n", env_warn.c_str());
+    }
+    if (ops::prefill_fp4_tc_enabled()) {
+        std::fprintf(stderr, "error: EXTENSA_PREFILL_FP4_TC remained enabled after override\n");
+        return 1;
+    }
+
+    std::string err;
+    std::vector<DumpHiddenInputRecord> records;
+    if (!input_jsonl.empty()) {
+        if (!load_dump_hidden_jsonl(input_jsonl, records, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 2;
+        }
+    } else {
+        tokenizer::Qwen4Tokenizer tok;
+        if (pretokenized_ids.empty() && !tok.load(model_dir, err)) {
+            std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> ids = !pretokenized_ids.empty() ? pretokenized_ids : tok.encode(prompt, /*allow_special=*/true);
+        if (ids.empty()) {
+            std::fprintf(stderr, "error: 0 tokens\n");
+            return 1;
+        }
+        DumpHiddenInputRecord rec{};
+        rec.seq_id = 0ull;
+        rec.token_ids = std::move(ids);
+        rec.scored_mask.assign(rec.token_ids.size(), 1u);
+        rec.scored_positions.resize(rec.token_ids.size());
+        for (uint32_t i = 0u; i < rec.token_ids.size(); ++i) rec.scored_positions[i] = i;
+        records.push_back(std::move(rec));
+    }
+
+    uint32_t max_seq_len = 0u;
+    for (const auto& r : records) {
+        if (r.token_ids.size() > max_seq_len) max_seq_len = static_cast<uint32_t>(r.token_ids.size());
+    }
+    if (max_seq_len > ctx_tokens) {
+        std::fprintf(stderr, "error: longest input sequence (%u tokens) exceeds --ctx %u\n", max_seq_len, ctx_tokens);
+        return 2;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "error: cannot create --output directory '%s': %s\n", out_dir.c_str(), ec.message().c_str());
+        return 1;
+    }
+
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    Qwen4Weights w;
+    w.expert_store = expert_store;
+    w.q4_kv = q4_kv;
+    w.lora_dir = lora_dir;
+    w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+        std::fprintf(stderr, "load error: %s\n", err.c_str());
+        return 1;
+    }
+    Qwen4Engine eng;
+    if (!eng.init(&w, ctx_tokens, err, nullptr, vram_headroom_mib, ple_cache_mb, q4_kv, /*direct_ple_explicit=*/direct_ple)) {
+        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
+        return 1;
+    }
+    eng.set_deterministic_promotions(true);
+    eng.set_deterministic_prefill(true);
+
+    if (!dump_lm_head_path.empty()) {
+        const auto lm_parent = std::filesystem::path(dump_lm_head_path).parent_path();
+        if (!lm_parent.empty()) {
+            std::filesystem::create_directories(lm_parent, ec);
+        }
+        if (!eng.dump_dequant_lm_head_bf16(dump_lm_head_path, err)) {
+            std::fprintf(stderr, "lm_head dump error: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[extensa] exported Q6_32-dequantized lm_head [%u, %u] BF16 to %s\n",
+                     w.lm_head.rows, w.lm_head.cols, dump_lm_head_path.c_str());
+    }
+
+    uint32_t shard_flags = 0u;
+    if (tap_fp8) shard_flags |= kHiddenFlagTapFp8;
+    if (parity_decode) shard_flags |= kHiddenFlagParityDecode;
+    if (fp8_tc) shard_flags |= kHiddenFlagFp8Tc;
+    shard_flags |= kHiddenFlagDeterministicPrefill;
+    if (!validate_dump_hidden_flags(shard_flags, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    struct ShardSummary {
+        std::string filename;
+        uint64_t num_sequences{0ull};
+        uint64_t total_tokens{0ull};
+        uint64_t total_scored{0ull};
+        uint64_t bytes{0ull};
+    };
+    std::vector<ShardSummary> shards;
+    HiddenShardWriter writer;
+    uint32_t shard_idx = 0u;
+    uint64_t cur_shard_tokens = 0ull;
+    uint64_t total_tokens = 0ull;
+    uint64_t total_scored = 0ull;
+
+    auto open_next_shard = [&]() -> bool {
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "shard_%05u.bin", shard_idx++);
+        const std::string full_path = (std::filesystem::path(out_dir) / fname).string();
+        if (!writer.open(full_path, shard_flags, Qwen4A3BShape::kHiddenSize, tap_layers, err)) return false;
+        shards.push_back(ShardSummary{fname, 0ull, 0ull, 0ull, 0ull});
+        cur_shard_tokens = 0ull;
+        return true;
+    };
+    auto close_cur_shard = [&]() -> bool {
+        if (!writer.is_open()) return true;
+        if (!writer.finalize(err)) return false;
+        auto& s = shards.back();
+        s.num_sequences = writer.header().num_sequences;
+        s.total_tokens = writer.header().total_tokens;
+        s.total_scored = writer.header().total_scored;
+        s.bytes = writer.bytes_written();
+        return true;
+    };
+
+    if (!open_next_shard()) {
+        std::fprintf(stderr, "shard open error: %s\n", err.c_str());
+        return 1;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t idx = 0u; idx < records.size(); ++idx) {
+        const auto& rec = records[idx];
+        if (shard_tokens > 0ull && cur_shard_tokens > 0ull &&
+            cur_shard_tokens + rec.token_ids.size() > shard_tokens) {
+            if (!close_cur_shard() || !open_next_shard()) {
+                std::fprintf(stderr, "shard rotate error: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!eng.reset(err)) {
+            std::fprintf(stderr, "reset error at seq %zu: %s\n", idx, err.c_str());
+            return 1;
+        }
+        HiddenDumpRequest req{};
+        req.tap_layers = tap_layers;
+        req.tap_span_start = rec.tap_span_start;
+        req.scored_positions = rec.scored_positions;
+        req.tap_fp8 = tap_fp8;
+        req.parity_decode_b8 = parity_decode;
+        HiddenDumpOutput out{};
+        if (!eng.forward_batch_dump_hidden(rec.token_ids.data(), static_cast<uint32_t>(rec.token_ids.size()),
+                                           req, out, err)) {
+            std::fprintf(stderr, "dump-hidden forward error at seq %zu (len=%zu): %s\n",
+                         idx, rec.token_ids.size(), err.c_str());
+            return 1;
+        }
+        if (!writer.write_sequence(rec.seq_id, rec.token_ids, rec.scored_mask, out, err)) {
+            std::fprintf(stderr, "shard write error at seq %zu: %s\n", idx, err.c_str());
+            return 1;
+        }
+        cur_shard_tokens += rec.token_ids.size();
+        total_tokens += rec.token_ids.size();
+        total_scored += rec.scored_positions.size();
+        if ((idx + 1u) % 64u == 0u || idx + 1u == records.size()) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const double tps = (elapsed > 1e-6) ? (static_cast<double>(total_tokens) / elapsed) : 0.0;
+            std::fprintf(stderr, "[extensa] dump-hidden: %zu/%zu seqs, %llu tokens (%llu scored), %.0f tok/s\n",
+                         idx + 1u, records.size(),
+                         static_cast<unsigned long long>(total_tokens),
+                         static_cast<unsigned long long>(total_scored), tps);
+        }
+    }
+    if (!close_cur_shard()) {
+        std::fprintf(stderr, "shard finalize error: %s\n", err.c_str());
+        return 1;
+    }
+
+    const std::string manifest_path = (std::filesystem::path(out_dir) / "manifest.json").string();
+    std::ofstream mfs(manifest_path, std::ios::binary | std::ios::trunc);
+    if (!mfs) {
+        std::fprintf(stderr, "error: cannot open manifest %s\n", manifest_path.c_str());
+        return 1;
+    }
+    mfs << "{\n";
+    mfs << "  \"format\": \"extensa_hidden_shard_v1\",\n";
+    mfs << "  \"version\": " << kHiddenShardVersion << ",\n";
+    mfs << "  \"mode\": \"" << (parity_decode ? "parity_decode" : "prefill") << "\",\n";
+    mfs << "  \"model_dir\": \"" << json_escape_str(model_dir) << "\",\n";
+    mfs << "  \"lora_dir\": \"" << json_escape_str(lora_dir) << "\",\n";
+    mfs << "  \"lora_scale\": " << lora_scale << ",\n";
+    mfs << "  \"hidden_size\": " << Qwen4A3BShape::kHiddenSize << ",\n";
+    mfs << "  \"vocab_size\": " << Qwen4A3BShape::kVocabSize << ",\n";
+    mfs << "  \"tap_dtype\": \"" << (tap_fp8 ? "fp8" : "bf16") << "\",\n";
+    mfs << "  \"forced_prefill_fp4_tc\": 0,\n";
+    mfs << "  \"forced_deterministic_prefill\": 1,\n";
+    mfs << "  \"prefill_fp8_tc\": " << (fp8_tc ? 1 : 0) << ",\n";
+    mfs << "  \"flags\": " << shard_flags << ",\n";
+    mfs << "  \"tap_layers\": [";
+    for (size_t i = 0u; i < tap_layers.size(); ++i) {
+        if (i > 0u) mfs << ", ";
+        mfs << tap_layers[i];
+    }
+    mfs << "],\n";
+    if (!dump_lm_head_path.empty()) {
+        mfs << "  \"lm_head_bf16\": \"" << json_escape_str(dump_lm_head_path) << "\",\n";
+    } else {
+        mfs << "  \"lm_head_bf16\": null,\n";
+    }
+    mfs << "  \"total_sequences\": " << records.size() << ",\n";
+    mfs << "  \"total_tokens\": " << total_tokens << ",\n";
+    mfs << "  \"total_scored\": " << total_scored << ",\n";
+    mfs << "  \"prefill_gpu_tokens\": " << eng.stats().prefill_gpu_tokens << ",\n";
+    mfs << "  \"chunk_forward_tokens\": " << eng.stats().chunk_forward_tokens << ",\n";
+    mfs << "  \"shards\": [\n";
+    for (size_t i = 0u; i < shards.size(); ++i) {
+        const auto& s = shards[i];
+        mfs << "    {\"file\": \"" << json_escape_str(s.filename) << "\", "
+            << "\"num_sequences\": " << s.num_sequences << ", "
+            << "\"total_tokens\": " << s.total_tokens << ", "
+            << "\"total_scored\": " << s.total_scored << ", "
+            << "\"bytes\": " << s.bytes << "}"
+            << (i + 1u < shards.size() ? "," : "") << "\n";
+    }
+    mfs << "  ]\n";
+    mfs << "}\n";
+    mfs.flush();
+    if (!mfs) {
+        std::fprintf(stderr, "error: failed writing manifest %s\n", manifest_path.c_str());
+        return 1;
+    }
+    std::fprintf(stderr,
+                 "[extensa] dump-hidden complete: %zu shard(s), %zu seqs, %llu tokens (%llu scored), "
+                 "gpu_prefill=%llu chunked=%llu -> %s\n",
+                 shards.size(), records.size(),
+                 static_cast<unsigned long long>(total_tokens),
+                 static_cast<unsigned long long>(total_scored),
+                 static_cast<unsigned long long>(eng.stats().prefill_gpu_tokens),
+                 static_cast<unsigned long long>(eng.stats().chunk_forward_tokens),
+                 manifest_path.c_str());
+    return 0;
+}
+
 int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& lora_dir,
                     float lora_scale,
@@ -1509,7 +1962,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string cmd = argv[1];
-    const std::string model_dir = argv[2];
+    std::string model_dir = argv[2];
+    int arg_start = 3;
+    if (cmd == "dump-hidden" && !model_dir.empty() && model_dir[0] == '-') {
+        model_dir.clear();
+        arg_start = 2;
+    }
     uint32_t ctx_tokens = 16384;
     uint32_t max_tokens = 128;
     float temperature = 0.0f;
@@ -1559,8 +2017,20 @@ int main(int argc, char** argv) {
     std::string expert_store_path;
     std::string prefix_cache_dir;
     std::string prefix_cache_disk_mib;
+    std::string dump_input_jsonl;
+    std::string dump_output_dir;
+    std::string dump_lm_head_path;
+    uint64_t dump_shard_tokens = 3000000ull;
+    std::string dump_layers_csv = "19,23,27,31,35";
+    bool dump_layers_set = false;
+    bool dump_tap_fp8 = true;
+    bool dump_tap_dtype_set = false;
+    bool dump_fp8_tc = true;
+    bool dump_fp8_tc_set = false;
+    bool dump_parity_decode = false;
+    bool dump_shard_tokens_set = false;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = arg_start; i < argc; ++i) {
         const std::string a = argv[i];
         if (i + 1 >= argc && cli_flag_takes_value(a)) {
             std::fprintf(stderr, "missing value for %s\n", a.c_str());
@@ -1750,6 +2220,44 @@ int main(int argc, char** argv) {
             json_object_mode = true;
         } else if (a == "--json-schema" && i + 1 < argc) {
             json_schema_file = argv[++i];
+        } else if (a == "--model" && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if ((a == "--input" || a == "--tokens-jsonl") && i + 1 < argc) {
+            dump_input_jsonl = argv[++i];
+        } else if ((a == "--output" || a == "--out-dir") && i + 1 < argc) {
+            dump_output_dir = argv[++i];
+        } else if (a == "--dump-lm-head" && i + 1 < argc) {
+            dump_lm_head_path = argv[++i];
+        } else if (a == "--shard-tokens" && i + 1 < argc) {
+            if (!parse_u64_cli(argv[++i], dump_shard_tokens)) {
+                std::fprintf(stderr, "invalid --shard-tokens (expected unsigned integer)\n");
+                return 2;
+            }
+            dump_shard_tokens_set = true;
+        } else if (a == "--layers" && i + 1 < argc) {
+            dump_layers_csv = argv[++i];
+            dump_layers_set = true;
+        } else if (a == "--tap-dtype" && i + 1 < argc) {
+            const std::string dt = argv[++i];
+            if (dt == "fp8") {
+                dump_tap_fp8 = true;
+            } else if (dt == "bf16") {
+                dump_tap_fp8 = false;
+            } else {
+                std::fprintf(stderr, "invalid --tap-dtype '%s' (expected 'fp8' or 'bf16')\n", dt.c_str());
+                return 2;
+            }
+            dump_tap_dtype_set = true;
+        } else if (a == "--fp8-tc" && i + 1 < argc) {
+            uint32_t v = 1u;
+            if (!parse_u32_cli(argv[++i], v, 0u, 1u)) {
+                std::fprintf(stderr, "invalid --fp8-tc (expected 0 or 1)\n");
+                return 2;
+            }
+            dump_fp8_tc = (v != 0u);
+            dump_fp8_tc_set = true;
+        } else if (a == "--parity-decode") {
+            dump_parity_decode = true;
         } else {
             std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
             return 2;
@@ -1778,6 +2286,16 @@ int main(int argc, char** argv) {
     }
     if (rows_from != 0 && cmd != "dump-logits") {
         std::fprintf(stderr, "error: --rows-from is only valid for dump-logits\n");
+        return 2;
+    }
+    if ((!dump_input_jsonl.empty() || !dump_output_dir.empty() || !dump_lm_head_path.empty() ||
+         dump_shard_tokens_set || dump_layers_set || dump_tap_dtype_set || dump_fp8_tc_set || dump_parity_decode) &&
+        cmd != "dump-hidden") {
+        std::fprintf(stderr, "error: dump-hidden flags (--input/--output/--shard-tokens/--layers/--tap-dtype/--fp8-tc/--parity-decode/--dump-lm-head) are only valid for dump-hidden\n");
+        return 2;
+    }
+    if (cmd == "dump-hidden" && model_dir.empty()) {
+        std::fprintf(stderr, "error: dump-hidden requires <model_dir> or --model <dir>\n");
         return 2;
     }
 
@@ -1836,6 +2354,14 @@ int main(int argc, char** argv) {
     (void) kv_mode_explicit;
     (void) profile;
     (void) ple_cache_mb;
+    (void) dump_input_jsonl;
+    (void) dump_output_dir;
+    (void) dump_lm_head_path;
+    (void) dump_shard_tokens;
+    (void) dump_layers_csv;
+    (void) dump_tap_fp8;
+    (void) dump_fp8_tc;
+    (void) dump_parity_decode;
 #endif
     extensa::ExpertStoreOptions expert_store;
     {
@@ -1883,7 +2409,7 @@ int main(int argc, char** argv) {
         return cmd_tokenize(model_dir, prompt, effort);
     }
     if (cmd != "inspect" && cmd != "load-test" && cmd != "generate" &&
-        cmd != "dump-logits" && cmd != "serve") {
+        cmd != "dump-logits" && cmd != "dump-hidden" && cmd != "serve") {
         std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
         print_usage();
         return 2;
@@ -1900,7 +2426,7 @@ int main(int argc, char** argv) {
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
         // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
         // the deterministic O_DIRECT path with the default row cache).
-        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
+        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" && cmd != "dump-hidden" &&
             extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
             direct_ple = false;
             const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
@@ -1934,6 +2460,25 @@ int main(int argc, char** argv) {
             }
             return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, prompt, pretokenized_ids, out_path,
                                          rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+        }
+        if (cmd == "dump-hidden") {
+            const std::string eff_out_dir = !dump_output_dir.empty() ? dump_output_dir : out_path;
+            if ((dump_input_jsonl.empty() && prompt.empty() && pretokenized_ids.empty()) || eff_out_dir.empty()) {
+                std::fprintf(stderr,
+                             "dump-hidden requires (--input FILE.jsonl | --prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) "
+                             "and --output DIR\n");
+                return 2;
+            }
+            std::vector<uint32_t> tap_layers;
+            std::string lerr;
+            if (!parse_layers_csv(dump_layers_csv, tap_layers, lerr)) {
+                std::fprintf(stderr, "error: %s\n", lerr.c_str());
+                return 2;
+            }
+            return cmd_dump_hidden_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied,
+                                         dump_input_jsonl, prompt, pretokenized_ids, eff_out_dir, dump_lm_head_path,
+                                         dump_shard_tokens, tap_layers, dump_tap_fp8, dump_fp8_tc, dump_parity_decode,
+                                         ctx_tokens, q4_kv, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;

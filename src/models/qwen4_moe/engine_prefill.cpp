@@ -561,9 +561,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t* vision_cursor,
                                       uint32_t vision_emb_count,
                                       const int32_t* d_mrope_pos3d_all,
-                                      bool defer_restore) {
+                                      bool defer_restore,
+                                      const HiddenDumpChunkSink* dump_sink) {
     if (forward_prefill_gpu_impl(token_ids, batch, compute_last_logits, err, cancel, out_cancelled, vision_embs_bf16,
-                                 vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore)) {
+                                 vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore, dump_sink)) {
         return true;
     }
     // Every failed or cancelled exit restores the deferred low-water tail so no resident expert slot is left
@@ -588,7 +589,8 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                            uint32_t* vision_cursor,
                                            uint32_t vision_emb_count,
                                            const int32_t* d_mrope_pos3d_all,
-                                           bool defer_restore) {
+                                           bool defer_restore,
+                                           const HiddenDumpChunkSink* dump_sink) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = PrefillMegaBatchPlan::kHardMaxBatch;
     constexpr uint32_t kStageHalf = PrefillMegaBatchPlan::kStageHalf;
@@ -683,9 +685,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         while (off < batch) {
             const uint32_t c = std::min<uint32_t>(sub_batch, batch - off);
             const bool last = (off + c == batch);
+            HiddenDumpChunkSink sub_sink{};
+            if (dump_sink) sub_sink = dump_sink->sub_slice(off);
             if (!forward_prefill_gpu(token_ids + off, c, last && compute_last_logits, err, cancel, out_cancelled,
                                      vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
-                                     last ? defer_restore : true)) {
+                                     last ? defer_restore : true, dump_sink ? &sub_sink : nullptr)) {
                 return false;
             }
             off += c;
@@ -781,9 +785,12 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 return false;
             }
             const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, batch - off);
+            HiddenDumpChunkSink sub_sink{};
+            if (dump_sink) sub_sink = dump_sink->sub_slice(off);
             if (!forward_chunk(token_ids + off, c, (off + c == batch) && compute_last_logits, err,
                                false, false, nullptr, nullptr, nullptr, 0u, 0u,
-                               vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all)) return false;
+                               vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
+                               TreeSpecDesc{}, dump_sink ? &sub_sink : nullptr)) return false;
             off += c;
         }
         return true;
@@ -1710,6 +1717,21 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     bool cur_buf_prefetched[kMaxStageBufs]{};
     bool pending_mlp_post_res = false;
 
+    uint32_t dump_local_tap_start = 0u;
+    uint32_t dump_local_tap_cnt = 0u;
+    uint32_t dump_dst_tap_start = 0u;
+    std::vector<std::pair<uint32_t, uint32_t>> dump_scored_pairs;
+    std::vector<uint16_t> dump_host_bf16_tile;
+    std::vector<uint8_t> dump_host_fp8_tile;
+    std::vector<float> dump_host_scale_tile;
+    if (dump_sink != nullptr) {
+        (void) compute_chunk_tap_overlap(dump_sink->seq_offset, batch, dump_sink->tap_span_start,
+                                         dump_sink->tap_span_len, dump_local_tap_start, dump_local_tap_cnt,
+                                         dump_dst_tap_start);
+        collect_chunk_scored_rows(dump_sink->seq_offset, batch, dump_sink->scored_positions,
+                                  dump_sink->total_scored, dump_scored_pairs);
+    }
+
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         if (cancel.is_cancelled()) {
@@ -1984,8 +2006,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         const size_t attn_fp8_bytes = (static_cast<size_t>(batch) * S::kHiddenSize + 255ull) & ~255ull;
         uint8_t* d_m_attn_fp8 = attn_fp8_prequant ? reinterpret_cast<uint8_t*>(d_m_shared_out) : nullptr;
         auto* d_m_attn_sc = attn_fp8_prequant ? reinterpret_cast<float*>(d_m_attn_fp8 + attn_fp8_bytes) : nullptr;
+        const int dump_tap_slot =
+            (dump_sink != nullptr && dump_local_tap_cnt > 0u && l > 0u) ? dump_sink->tap_slot_for_layer(l - 1u) : -1;
         const bool need_attn_f32 =
-            !attn_fp8_prequant || (drafter_ && l > 0u && keep_taps > 0u && drafter_->tap_slot(l - 1u) >= 0);
+            !attn_fp8_prequant || (drafter_ && l > 0u && keep_taps > 0u && drafter_->tap_slot(l - 1u) >= 0) ||
+            (dump_tap_slot >= 0);
         uint16_t* attn_mixed_bf16 =
             ((!pf_f32 && !use_fp8_tc) || (attn_fp8_prequant && !lw.is_qsa)) ? d_m_mixed_bf16 : nullptr;
         if (!run_hc_tiled(lw.attn_hc, /*has_inject=*/true, /*post_res_from_block_out=*/pending_mlp_post_res,
@@ -2001,6 +2026,55 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 if (!drafter_->record_tap_mixed_to(d_m_mixed + static_cast<size_t>(tap_start) * S::kHiddenSize,
                                                    d_m_taps, keep_taps, static_cast<uint32_t>(slot), stream_, err))
                     return fail();
+            }
+        }
+        // dump-hidden tap capture: MUST run strictly BEFORE GDN/QSA aliases d_m_mixed!
+        if (dump_tap_slot >= 0) {
+            constexpr uint32_t kDumpTapTile = 4096u;
+            const uint32_t slot_u = static_cast<uint32_t>(dump_tap_slot);
+            for (uint32_t off = 0u; off < dump_local_tap_cnt; off += kDumpTapTile) {
+                const uint32_t tc = std::min<uint32_t>(kDumpTapTile, dump_local_tap_cnt - off);
+                const float* src_f32 =
+                    d_m_mixed + static_cast<size_t>(dump_local_tap_start + off) * S::kHiddenSize;
+                if (dump_sink->tap_fp8) {
+                    auto* d_fp8 = reinterpret_cast<uint8_t*>(d_w_bf16_primary);
+                    const size_t fp8_bytes = (static_cast<size_t>(tc) * S::kHiddenSize + 255ull) & ~255ull;
+                    auto* d_sc = reinterpret_cast<float*>(d_fp8 + fp8_bytes);
+                    if (!blas_.quantize_f32_to_fp8_rowwise(src_f32, d_fp8, d_sc, tc, S::kHiddenSize, stream_, err))
+                        return fail();
+                    dump_host_fp8_tile.resize(static_cast<size_t>(tc) * S::kHiddenSize);
+                    dump_host_scale_tile.resize(tc);
+                    if (!cuda_copy_d2h_async(dump_host_fp8_tile.data(), d_fp8, dump_host_fp8_tile.size(), stream_, err) ||
+                        !cuda_copy_d2h_async(dump_host_scale_tile.data(), d_sc,
+                                             static_cast<size_t>(tc) * sizeof(float), stream_, err) ||
+                        !cuda_stream_sync(stream_, err)) {
+                        return fail();
+                    }
+                    for (uint32_t i = 0u; i < tc; ++i) {
+                        const size_t out_row =
+                            static_cast<size_t>(dump_dst_tap_start + off + i) * dump_sink->num_taps + slot_u;
+                        std::memcpy(dump_sink->dst_taps_fp8 + out_row * S::kHiddenSize,
+                                    dump_host_fp8_tile.data() + static_cast<size_t>(i) * S::kHiddenSize,
+                                    S::kHiddenSize);
+                        dump_sink->dst_tap_scales[out_row] = dump_host_scale_tile[i];
+                    }
+                } else {
+                    auto* d_bf16 = d_w_bf16_primary;
+                    if (!blas_.convert_f32_to_bf16(src_f32, d_bf16, tc * S::kHiddenSize, stream_, err)) return fail();
+                    dump_host_bf16_tile.resize(static_cast<size_t>(tc) * S::kHiddenSize);
+                    if (!cuda_copy_d2h_async(dump_host_bf16_tile.data(), d_bf16,
+                                             dump_host_bf16_tile.size() * sizeof(uint16_t), stream_, err) ||
+                        !cuda_stream_sync(stream_, err)) {
+                        return fail();
+                    }
+                    for (uint32_t i = 0u; i < tc; ++i) {
+                        const size_t out_row =
+                            static_cast<size_t>(dump_dst_tap_start + off + i) * dump_sink->num_taps + slot_u;
+                        std::memcpy(dump_sink->dst_taps_bf16 + out_row * S::kHiddenSize,
+                                    dump_host_bf16_tile.data() + static_cast<size_t>(i) * S::kHiddenSize,
+                                    S::kHiddenSize * sizeof(uint16_t));
+                    }
+                }
             }
         }
 
@@ -3586,6 +3660,40 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         if (has_next_layer) {
             cur_plan = next_plan;
             std::memcpy(cur_buf_prefetched, next_buf_prefetched, sizeof(cur_buf_prefetched));
+        }
+    }
+
+    // dump-hidden batched final_hc_mixer capture: layer 39 has already flushed pending_mlp_post_res into d_m_R.
+    // Run batched run_hc_tiled(final_hc_mixer, has_inject=false, post_res=false) into d_m_mixed and gather scored rows.
+    if (dump_sink != nullptr && !dump_scored_pairs.empty()) {
+        EXTENSA_ASSERT(!pending_mlp_post_res);
+        if (!run_hc_tiled(w_->final_hc_mixer, /*has_inject=*/false, /*post_res_from_block_out=*/false,
+                          /*mixed_bf16_out=*/nullptr, /*mixed_fp8_out=*/nullptr, /*mixed_scales_out=*/nullptr,
+                          /*write_mixed_f32=*/true)) {
+            return fail();
+        }
+        constexpr uint32_t kDumpHidTile = 4096u;
+        size_t pair_cursor = 0u;
+        for (uint32_t off = 0u; off < batch && pair_cursor < dump_scored_pairs.size(); off += kDumpHidTile) {
+            const uint32_t tc = std::min<uint32_t>(kDumpHidTile, batch - off);
+            if (dump_scored_pairs[pair_cursor].first >= off + tc) continue;
+            const float* src_f32 = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
+            auto* d_bf16 = d_w_bf16_primary;
+            if (!blas_.convert_f32_to_bf16(src_f32, d_bf16, tc * S::kHiddenSize, stream_, err)) return fail();
+            dump_host_bf16_tile.resize(static_cast<size_t>(tc) * S::kHiddenSize);
+            if (!cuda_copy_d2h_async(dump_host_bf16_tile.data(), d_bf16,
+                                     dump_host_bf16_tile.size() * sizeof(uint16_t), stream_, err) ||
+                !cuda_stream_sync(stream_, err)) {
+                return fail();
+            }
+            while (pair_cursor < dump_scored_pairs.size() && dump_scored_pairs[pair_cursor].first < off + tc) {
+                const uint32_t local_in_tile = dump_scored_pairs[pair_cursor].first - off;
+                const uint32_t global_score_idx = dump_scored_pairs[pair_cursor].second;
+                std::memcpy(dump_sink->dst_final_hidden_bf16 + static_cast<size_t>(global_score_idx) * S::kHiddenSize,
+                            dump_host_bf16_tile.data() + static_cast<size_t>(local_in_tile) * S::kHiddenSize,
+                            S::kHiddenSize * sizeof(uint16_t));
+                ++pair_cursor;
+            }
         }
     }
 
