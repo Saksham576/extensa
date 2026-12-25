@@ -269,6 +269,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
                                nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
                 return false;
             }
+            out.chunk_rows += c;
             off += c;
         }
         return true;
@@ -309,6 +310,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
                                          /*defer_restore=*/next_uses_gpu_pf, &sub)) {
                     return false;
                 }
+                out.gpu_prefill_rows += chunk;
             } else {
                 // <96-token tail or tiny-VRAM fallback: flush deferred slots and capture every tail token via forward_chunk!
                 if (!flush_deferred_borrowed_slots(err)) return false;
@@ -322,6 +324,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
                                        nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
                         return false;
                     }
+                    out.chunk_rows += c;
                     sub_off += c;
                 }
             }
@@ -341,6 +344,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
                            nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, &sub)) {
             return false;
         }
+        out.chunk_rows += c;
         off += c;
     }
     return true;

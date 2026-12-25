@@ -227,7 +227,23 @@ def list_shard_files(shards_dir: Path) -> list[Path]:
     return files
 
 
-def iter_shard_sequences(shard_path: Path) -> Iterator[ShardSequence]:
+def validate_training_shard_header(
+    shard_path: Path, flags: int, tap_layers: list[int], expected_layers: list[int] | None
+) -> None:
+    """Training shards must be deterministic GPU-prefill dumps whose taps match the drafter exactly."""
+    if flags & FLAG_FP4_TC:
+        raise ValueError(f"{shard_path}: refusing W4A4 FP4-TC shard (FLAG_FP4_TC=1)")
+    if flags & FLAG_PARITY_DECODE:
+        raise ValueError(f"{shard_path}: refusing --parity-decode reference shard for training")
+    if not flags & FLAG_DETERMINISTIC_PREFILL:
+        raise ValueError(f"{shard_path}: refusing nondeterministic prefill shard (FLAG_DETERMINISTIC_PREFILL=0)")
+    if expected_layers is not None and list(tap_layers) != list(expected_layers):
+        raise ValueError(
+            f"{shard_path}: tap layers {list(tap_layers)} do not match drafter target_layer_ids {list(expected_layers)}"
+        )
+
+
+def iter_shard_sequences(shard_path: Path, expected_layers: list[int] | None = None) -> Iterator[ShardSequence]:
     with shard_path.open("rb") as fh:
         raw_hdr = fh.read(SHARD_HEADER_SIZE)
         if len(raw_hdr) != SHARD_HEADER_SIZE:
@@ -236,9 +252,8 @@ def iter_shard_sequences(shard_path: Path) -> Iterator[ShardSequence]:
         if u[0] != SHARD_MAGIC or u[1] != SHARD_VERSION:
             raise ValueError(f"{shard_path}: invalid magic/version {u[0]!r}/{u[1]}")
         flags, hidden_size, num_taps = u[2], u[3], u[4]
-        if flags & FLAG_FP4_TC:
-            raise ValueError(f"{shard_path}: refusing W4A4 FP4-TC shard (FLAG_FP4_TC=1)")
         tap_layers = list(u[5 : 5 + num_taps])
+        validate_training_shard_header(shard_path, flags, tap_layers, expected_layers)
         num_sequences = u[13]
         tap_fp8 = bool(flags & FLAG_TAP_FP8)
 
@@ -875,12 +890,18 @@ def train_main(args: argparse.Namespace) -> int:
     lm_head_w = load_lm_head_bf16(args.lm_head, cfg.vocab_size, cfg.hidden_size, device)
     shard_files = list_shard_files(args.shards_dir)
 
-    # Count total sequences across shards for exact epoch/step progress scheduling
+    # Validate every shard up front (flags, exact ordered tap IDs, hidden size) and count sequences
+    # for exact epoch/step progress scheduling.
     total_seqs = 0
     for sp in shard_files:
         with sp.open("rb") as fh:
             u = struct.unpack(SHARD_HEADER_FMT, fh.read(SHARD_HEADER_SIZE))
-            total_seqs += int(u[13])
+        if u[0] != SHARD_MAGIC or u[1] != SHARD_VERSION:
+            raise ValueError(f"{sp}: invalid magic/version {u[0]!r}/{u[1]}")
+        validate_training_shard_header(sp, int(u[2]), list(u[5 : 5 + u[4]]), cfg.target_layer_ids)
+        if int(u[3]) != cfg.hidden_size:
+            raise ValueError(f"{sp}: hidden_size {u[3]} != drafter hidden_size {cfg.hidden_size}")
+        total_seqs += int(u[13])
     assert total_seqs > 0, "0 sequences in shards"
 
     steps_per_epoch = max(1, math.ceil(total_seqs / args.grad_accum))
@@ -897,6 +918,7 @@ def train_main(args: argparse.Namespace) -> int:
     qat_active = False
     pre_qat_saved = False
     global_step = 0
+    qat_steps = 0
     accum_count = 0
     step_t0 = time.time()
     opt.zero_grad(set_to_none=True)
@@ -907,12 +929,70 @@ def train_main(args: argparse.Namespace) -> int:
         flush=True,
     )
 
+    last_st: dict | None = None
+
+    def optimizer_step(n_accum: int, st: dict) -> None:
+        nonlocal global_step, qat_steps, accum_count, step_t0
+        # sequence_step_backward scaled every loss by 1/grad_accum; rescale a partial batch to a true mean.
+        if n_accum < args.grad_accum:
+            fix = float(args.grad_accum) / float(n_accum)
+            for p in model.parameters():
+                if p.grad is not None:
+                    p.grad.mul_(fix)
+        if args.anchor_pull > 0.0 and init_params:
+            pull_loss = torch.zeros((), device=device)
+            for name, p in model.named_parameters():
+                pull_loss = pull_loss + (p.float() - init_params[name]).square().sum()
+            (args.anchor_pull * 1e-4 * pull_loss).backward()
+
+        if not qat_active:
+            if global_step < warmup_steps:
+                lr_now = args.lr * float(global_step + 1) / float(warmup_steps)
+            else:
+                prog = (global_step - warmup_steps) / max(1, qat_start_step - warmup_steps)
+                lr_now = cosine_lr(prog, args.lr, args.qat_lr_start)
+        else:
+            prog = (global_step - qat_start_step) / max(1, total_steps - qat_start_step)
+            lr_now = cosine_lr(prog, args.qat_lr_start, args.qat_lr_end)
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+
+        grad_norm = float(nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item())
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        if ema is not None:
+            ema.update(model)
+
+        global_step += 1
+        if qat_active:
+            qat_steps += 1
+        accum_count = 0
+        if global_step % args.log_every == 0 or global_step == total_steps:
+            dt = time.time() - step_t0
+            step_t0 = time.time()
+            w_den = max(1e-6, st["w"])
+            rec = {
+                "step": global_step,
+                "epoch": round(global_step / steps_per_epoch, 4),
+                "qat": int(qat_active),
+                "lr": lr_now,
+                "grad_norm": grad_norm,
+                "kl_07": st["kl_07"] / w_den,
+                "kl_10": st["kl_10"] / w_den,
+                "ce": st["ce"] / w_den,
+                "sel_kl": st["sel_kl"] / w_den,
+                "sec": round(dt, 2),
+            }
+            with metrics_path.open("a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
+            print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+
     n_full_epochs = math.ceil(args.epochs)
     for ep in range(n_full_epochs):
         order = list(shard_files)
         rng.shuffle(order)
         for sp in order:
-            for seq in iter_shard_sequences(sp):
+            for seq in iter_shard_sequences(sp, cfg.target_layer_ids):
                 if global_step >= total_steps:
                     break
                 # Pre-QAT snapshot + transition into NVFP4 4/6 QAT STE + EMA
@@ -948,54 +1028,27 @@ def train_main(args: argparse.Namespace) -> int:
                 if st["rows"] <= 0:
                     continue
                 accum_count += 1
+                last_st = st
                 if accum_count >= args.grad_accum:
-                    if args.anchor_pull > 0.0 and init_params:
-                        pull_loss = torch.zeros((), device=device)
-                        for name, p in model.named_parameters():
-                            pull_loss = pull_loss + (p.float() - init_params[name]).square().sum()
-                        (args.anchor_pull * 1e-4 * pull_loss).backward()
-
-                    if not qat_active:
-                        if global_step < warmup_steps:
-                            lr_now = args.lr * float(global_step + 1) / float(warmup_steps)
-                        else:
-                            prog = (global_step - warmup_steps) / max(1, qat_start_step - warmup_steps)
-                            lr_now = cosine_lr(prog, args.lr, args.qat_lr_start)
-                    else:
-                        prog = (global_step - qat_start_step) / max(1, total_steps - qat_start_step)
-                        lr_now = cosine_lr(prog, args.qat_lr_start, args.qat_lr_end)
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr_now
-
-                    grad_norm = float(nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item())
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    if ema is not None:
-                        ema.update(model)
-
-                    global_step += 1
-                    accum_count = 0
-                    if global_step % args.log_every == 0 or global_step == total_steps:
-                        dt = time.time() - step_t0
-                        step_t0 = time.time()
-                        w_den = max(1e-6, st["w"])
-                        rec = {
-                            "step": global_step,
-                            "epoch": round(global_step / steps_per_epoch, 4),
-                            "qat": int(qat_active),
-                            "lr": lr_now,
-                            "grad_norm": grad_norm,
-                            "kl_07": st["kl_07"] / w_den,
-                            "kl_10": st["kl_10"] / w_den,
-                            "ce": st["ce"] / w_den,
-                            "sel_kl": st["sel_kl"] / w_den,
-                            "sec": round(dt, 2),
-                        }
-                        with metrics_path.open("a", encoding="utf-8") as mf:
-                            mf.write(json.dumps(rec) + "\n")
-                        print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+                    optimizer_step(accum_count, st)
             if global_step >= total_steps:
                 break
+        # Flush the epoch's partial accumulation instead of silently dropping it.
+        if accum_count > 0 and global_step < total_steps:
+            optimizer_step(accum_count, last_st)
+
+    if global_step == 0:
+        raise RuntimeError(
+            "training made zero optimizer updates (no sequence produced loss rows); refusing to export unchanged weights"
+        )
+    if qat_active and qat_steps == 0:
+        raise RuntimeError("QAT was enabled but made zero QAT optimizer updates; refusing to export")
+    print(f"[dflash2-local] optimizer updates={global_step} (QAT updates={qat_steps})", flush=True)
+    (args.out_dir / "train_summary.json").write_text(
+        json.dumps({"optimizer_steps": global_step, "qat_steps": qat_steps, "planned_steps": total_steps,
+                    "sequences": total_seqs, "qat_active": qat_active}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     final_dir = args.out_dir / ("ckpt-qat-final" if qat_active else "ckpt-final")
     save_bf16_checkpoint(model.state_dict(), args.init_drafter / "config.json", final_dir, cfg.num_hidden_layers)
@@ -1075,6 +1128,22 @@ def self_test() -> int:
     rng = np.random.default_rng(2026)
     H = 64
     layers = [19, 23, 27, 31, 35]
+
+    # 0. Training shard guards: decode-reference, nondeterministic and wrong-tap shards are rejected.
+    ok_flags = FLAG_FP8_TC | FLAG_DETERMINISTIC_PREFILL
+    validate_training_shard_header(Path("ok.bin"), ok_flags, layers, layers)
+    for bad_flags, bad_layers, needle in (
+        (ok_flags | FLAG_PARITY_DECODE, layers, "parity-decode"),
+        (FLAG_FP8_TC, layers, "nondeterministic"),
+        (ok_flags | FLAG_FP4_TC, layers, "W4A4"),
+        (ok_flags, [19, 23, 27, 35, 31], "target_layer_ids"),
+        (ok_flags, [18, 23, 27, 31, 35], "target_layer_ids"),
+    ):
+        try:
+            validate_training_shard_header(Path("bad.bin"), bad_flags, bad_layers, layers)
+            raise AssertionError(f"shard guard should have rejected {needle}")
+        except ValueError as e:
+            assert needle in str(e), str(e)
 
     # 1. Exact 81-tensor schema count check
     names_81 = expected_dflash2_tensor_names(5)

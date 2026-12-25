@@ -1460,6 +1460,14 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    struct SeqCoverage {
+        uint64_t seq_id;
+        uint32_t seq_len;
+        uint32_t gpu_prefill_rows;
+        uint32_t chunk_rows;
+    };
+    std::vector<SeqCoverage> seq_coverage;
+    seq_coverage.reserve(records.size());
     for (size_t idx = 0u; idx < records.size(); ++idx) {
         const auto& rec = records[idx];
         if (shard_tokens > 0ull && cur_shard_tokens > 0ull &&
@@ -1486,6 +1494,8 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
                          idx, rec.token_ids.size(), err.c_str());
             return 1;
         }
+        seq_coverage.push_back({rec.seq_id, static_cast<uint32_t>(rec.token_ids.size()),
+                                out.gpu_prefill_rows, out.chunk_rows});
         if (!writer.write_sequence(rec.seq_id, rec.token_ids, rec.scored_mask, out, err)) {
             std::fprintf(stderr, "shard write error at seq %zu: %s\n", idx, err.c_str());
             return 1;
@@ -1543,6 +1553,14 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     mfs << "  \"total_scored\": " << total_scored << ",\n";
     mfs << "  \"prefill_gpu_tokens\": " << eng.stats().prefill_gpu_tokens << ",\n";
     mfs << "  \"chunk_forward_tokens\": " << eng.stats().chunk_forward_tokens << ",\n";
+    mfs << "  \"sequences\": [\n";
+    for (size_t i = 0u; i < seq_coverage.size(); ++i) {
+        const auto& c = seq_coverage[i];
+        mfs << "    {\"seq_id\": " << c.seq_id << ", \"seq_len\": " << c.seq_len
+            << ", \"gpu_prefill_rows\": " << c.gpu_prefill_rows << ", \"chunk_rows\": " << c.chunk_rows << "}"
+            << (i + 1u < seq_coverage.size() ? "," : "") << "\n";
+    }
+    mfs << "  ],\n";
     mfs << "  \"shards\": [\n";
     for (size_t i = 0u; i < shards.size(); ++i) {
         const auto& s = shards[i];

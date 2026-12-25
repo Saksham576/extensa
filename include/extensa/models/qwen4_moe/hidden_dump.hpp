@@ -154,6 +154,8 @@ struct HiddenDumpOutput {
     std::vector<uint8_t> taps_fp8;            // [tap_span_len, num_taps, hidden_size] when tap_fp8
     std::vector<float> tap_scales;            // [tap_span_len, num_taps] when tap_fp8
     std::vector<uint16_t> final_hidden_bf16;  // [num_scored, hidden_size]
+    uint32_t gpu_prefill_rows{0u};            // tokens that actually ran through forward_prefill_gpu
+    uint32_t chunk_rows{0u};                  // tokens that ran through forward_chunk (decode path / fallback)
 };
 
 // Chunk-level capture sink passed down through forward_prefill_gpu / forward_chunk so multi-chunking,

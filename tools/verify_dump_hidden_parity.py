@@ -55,6 +55,8 @@ FLAG_FP4_TC = 1 << 2
 FLAG_FP8_TC = 1 << 3
 FLAG_DETERMINISTIC_PREFILL = 1 << 4
 
+GPU_PREFILL_MIN_TOKENS = 96
+
 DEFAULT_KLD_LIMIT = 0.005
 DEFAULT_COS_LIMIT = 0.999
 
@@ -408,9 +410,21 @@ def verify_parity(
     lm_head_path: Path | None,
     kld_limit: float,
     cos_limit: float,
+    expected_layers: list[int] | None = None,
+    require_prefill_coverage: bool = True,
 ) -> tuple[bool, dict]:
     pf_hdrs, pf_recs, pf_man = load_dump_dir(prefill_dir)
     dec_hdrs, dec_recs, dec_man = load_dump_dir(decode_dir)
+
+    # Every shard on both sides must carry the same ordered tap layers and hidden size.
+    ref_layers = list(expected_layers) if expected_layers is not None else pf_hdrs[0].tap_layers
+    ref_hidden = pf_hdrs[0].hidden_size
+    for side, hdrs in (("prefill", pf_hdrs), ("decode", dec_hdrs)):
+        for i, h in enumerate(hdrs):
+            if h.tap_layers != ref_layers:
+                raise ValueError(f"{side} shard #{i} tap_layers {h.tap_layers} != expected {ref_layers}")
+            if h.hidden_size != ref_hidden:
+                raise ValueError(f"{side} shard #{i} hidden_size {h.hidden_size} != {ref_hidden}")
 
     for h in pf_hdrs:
         if h.fp4_tc:
@@ -432,6 +446,48 @@ def verify_parity(
         )
     if len(pf_recs) != len(dec_recs) or not pf_recs:
         raise ValueError(f"sequence count mismatch: prefill={len(pf_recs)} vs decode={len(dec_recs)}")
+
+    # Prefill coverage: count the rows that really ran through GPU prefill, per sequence. Without this
+    # the gate can pass while every candidate row silently fell back to the decode path.
+    coverage: list[dict] = []
+    if pf_man is not None and isinstance(pf_man.get("sequences"), list):
+        if pf_man.get("mode") != "prefill":
+            raise ValueError(f"prefill manifest mode is {pf_man.get('mode')!r}, expected 'prefill'")
+        if dec_man is not None and dec_man.get("mode") not in (None, "parity_decode"):
+            raise ValueError(f"decode manifest mode is {dec_man.get('mode')!r}, expected 'parity_decode'")
+        coverage = [
+            {
+                "seq_id": int(c["seq_id"]),
+                "seq_len": int(c["seq_len"]),
+                "gpu_prefill_rows": int(c["gpu_prefill_rows"]),
+                "chunk_rows": int(c["chunk_rows"]),
+            }
+            for c in pf_man["sequences"]
+        ]
+        if len(coverage) != len(pf_recs):
+            raise ValueError(f"manifest lists {len(coverage)} sequences but shards hold {len(pf_recs)}")
+        for c, rec in zip(coverage, pf_recs):
+            if c["seq_id"] != rec.seq_id or c["seq_len"] != rec.seq_len:
+                raise ValueError(f"manifest coverage does not match shard order at seq_id={rec.seq_id}")
+            if c["gpu_prefill_rows"] + c["chunk_rows"] != c["seq_len"]:
+                raise ValueError(f"coverage rows do not sum to seq_len on seq_id={rec.seq_id}")
+    elif require_prefill_coverage:
+        raise ValueError("prefill manifest has no per-sequence coverage; re-dump with a current extensa build")
+    long_recs = [c for c in coverage if c["seq_len"] >= GPU_PREFILL_MIN_TOKENS]
+    longest = max(coverage, key=lambda c: c["seq_len"]) if coverage else None
+    coverage_pass = True
+    if require_prefill_coverage:
+        coverage_pass = longest is not None and longest["gpu_prefill_rows"] > 0
+    coverage_summary = {
+        "gpu_prefill_rows": sum(c["gpu_prefill_rows"] for c in coverage),
+        "fallback_chunk_rows": sum(c["chunk_rows"] for c in coverage),
+        "long_sequences": len(long_recs),
+        "long_sequences_with_gpu_prefill": sum(1 for c in long_recs if c["gpu_prefill_rows"] > 0),
+        "longest_seq_len": longest["seq_len"] if longest else 0,
+        "longest_gpu_prefill_rows": longest["gpu_prefill_rows"] if longest else 0,
+        "per_sequence": coverage,
+        "pass": coverage_pass,
+    }
 
     if lm_head_path is None:
         for man, base in ((pf_man, prefill_dir), (dec_man, decode_dir)):
@@ -501,7 +557,7 @@ def verify_parity(
     max_kld = float(np.max(kls))
     kld_pass = mean_kld <= kld_limit
 
-    passed = taps_pass and kld_pass
+    passed = taps_pass and kld_pass and coverage_pass
     report = {
         "pass": passed,
         "sequences": len(pf_recs),
@@ -525,6 +581,7 @@ def verify_parity(
         },
         "final_hidden": final_hidden_summary,
         "taps": layer_summary,
+        "prefill_coverage": coverage_summary,
     }
     if not passed and pf_hdrs[0].fp8_tc:
         report["hint"] = (
@@ -587,11 +644,27 @@ def run_live_parity(args: argparse.Namespace) -> int:
                 print(f"[step0] FAIL: {label} command exited with {proc.returncode}", file=sys.stderr)
                 return proc.returncode
 
-        passed, report = verify_parity(pf_dir, dec_dir, lm_head_path, args.kld_limit, args.cos_limit)
+        layers = [int(x) for x in args.layers.split(",") if x.strip()]
+        passed, report = verify_parity(pf_dir, dec_dir, lm_head_path, args.kld_limit, args.cos_limit,
+                                       expected_layers=layers)
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))
         return 0 if passed else 1
+
+
+def write_synthetic_manifest(dir_path: Path, mode: str, seqs: list[tuple[int, int, int, int]]) -> None:
+    """seqs: (seq_id, seq_len, gpu_prefill_rows, chunk_rows) per sequence, in shard order."""
+    man = {
+        "format": "extensa_hidden_shard_v1",
+        "mode": mode,
+        "lm_head_bf16": None,
+        "sequences": [
+            {"seq_id": a, "seq_len": b, "gpu_prefill_rows": c, "chunk_rows": d} for a, b, c, d in seqs
+        ],
+        "shards": [{"file": "shard_00000.bin"}],
+    }
+    (dir_path / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
 
 
 def self_test() -> int:
@@ -620,17 +693,36 @@ def self_test() -> int:
             dec_flags = tap_flag | FLAG_PARITY_DECODE | FLAG_DETERMINISTIC_PREFILL
             write_synthetic_shard(pf_dir / "shard_00000.bin", pf_flags, H, layers, [(0, toks, mask, 0, taps, hid)])
             write_synthetic_shard(dec_dir / "shard_00000.bin", dec_flags, H, layers, [(0, toks, mask, 0, taps, hid)])
-            ok, rep = verify_parity(pf_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT)
+            write_synthetic_manifest(pf_dir, "prefill", [(0, 32, 32, 0)])
+            write_synthetic_manifest(dec_dir, "parity_decode", [(0, 32, 0, 32)])
+            ok, rep = verify_parity(pf_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT,
+                                    expected_layers=layers)
             assert ok, f"identical {name} should pass: {rep}"
             assert rep["logits"]["mean_kld"] < 1e-6, rep
             for lid in layers:
                 assert rep["taps"][str(lid)]["mean_cos"] > 0.99999, rep
+
+            # Identical data but every row fell back to the decode path -> coverage gate must FAIL
+            write_synthetic_manifest(pf_dir, "prefill", [(0, 32, 0, 32)])
+            ok_cov, rep_cov = verify_parity(pf_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT)
+            assert not ok_cov and not rep_cov["prefill_coverage"]["pass"], f"zero coverage must fail: {rep_cov}"
+            assert rep_cov["prefill_coverage"]["fallback_chunk_rows"] == 32, rep_cov
+            write_synthetic_manifest(pf_dir, "prefill", [(0, 32, 32, 0)])
+
+            # Wrong tap order must be rejected
+            try:
+                verify_parity(pf_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT,
+                              expected_layers=list(reversed(layers)))
+                raise AssertionError("wrong tap order should have been rejected!")
+            except ValueError as e:
+                assert "tap_layers" in str(e), str(e)
 
             # Corrupted final_hidden -> KLD > 0.005 must FAIL
             bad_pf_dir = tmp / f"pf_bad_kld_{name}"
             bad_pf_dir.mkdir()
             bad_hid = hid + rng.standard_normal(hid.shape).astype(np.float32) * 0.45
             write_synthetic_shard(bad_pf_dir / "shard_00000.bin", pf_flags, H, layers, [(0, toks, mask, 0, taps, bad_hid)])
+            write_synthetic_manifest(bad_pf_dir, "prefill", [(0, 32, 32, 0)])
             ok_bad, rep_bad = verify_parity(bad_pf_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT)
             assert not ok_bad and not rep_bad["logits"]["pass"], f"bad KLD must fail: {rep_bad}"
 
@@ -640,6 +732,7 @@ def self_test() -> int:
             bad_taps = taps.copy()
             bad_taps[:, 4, :] += rng.standard_normal(bad_taps[:, 4, :].shape).astype(np.float32) * 0.25
             write_synthetic_shard(bad_tap_dir / "shard_00000.bin", pf_flags, H, layers, [(0, toks, mask, 0, bad_taps, hid)])
+            write_synthetic_manifest(bad_tap_dir, "prefill", [(0, 32, 32, 0)])
             ok_tap, rep_tap = verify_parity(bad_tap_dir, dec_dir, lm_path, DEFAULT_KLD_LIMIT, DEFAULT_COS_LIMIT)
             assert not ok_tap and not rep_tap["taps"]["35"]["pass"], f"bad tap cos must fail: {rep_tap}"
 
@@ -659,7 +752,8 @@ def self_test() -> int:
         except ValueError as e:
             assert "W4A4" in str(e) or "Fp4Tc" in str(e), str(e)
 
-    print("PASS: verify_dump_hidden_parity self-test (BF16/FP8 exact match, KLD gate fail, tap cos gate fail, W4A4 reject)")
+    print("PASS: verify_dump_hidden_parity self-test (BF16/FP8 exact match, KLD gate fail, tap cos gate fail, "
+          "zero-coverage fail, tap-order reject, W4A4 reject)")
     return 0
 
 
