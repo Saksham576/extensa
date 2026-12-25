@@ -22,6 +22,12 @@ inline void test_dump_hidden_cpu() {
     namespace fs = std::filesystem;
     using namespace extensa::models::qwen4_moe;
 
+    // 0. Parity reference defaults to forward_chunk(B=8), the deterministic stream8 MoE width.
+    {
+        const HiddenDumpRequest req{};
+        EXTENSA_ASSERT(!req.parity_decode_b8 && req.parity_chunk == 8u);
+    }
+
     // 1. Forced-flag invariants (Trap 1: NEVER W4A4 FP4-TC!)
     {
         std::string err;

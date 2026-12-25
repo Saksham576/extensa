@@ -19,7 +19,7 @@ Usage:
   # 2. End-to-end live run (short + 2K prompts) invoking ./build/extensa:
   python3 tools/verify_dump_hidden_parity.py \\
       --extensa ./build/extensa --model /path/to/Qwen4-35B-A3B-NVFP4 \\
-      [--lora /path/to/lora] [--fp8-tc 1] [--tap-dtype fp8]
+      [--lora /path/to/lora] [--fp8-tc 0] [--tap-dtype fp8] [--noise-floor]
 
   # 3. Built-in CPU self-test (zero GPU/torch required):
   python3 tools/verify_dump_hidden_parity.py --self-test
@@ -591,6 +591,37 @@ def verify_parity(
     return passed, report
 
 
+def measure_noise_floor(ref_dir: Path, alt_dir: Path, lm_head_path: Path) -> dict:
+    """Decode-vs-decode floor: forward_chunk(B=8) vs forward_chunk(B=1) on the same tokens.
+
+    Top-8 routing turns any rounding difference into occasional expert swaps that compound over 40 layers, so
+    two valid decode batch shapes already disagree. The gate limits are only meaningful against this floor.
+    """
+    ref_hdrs, ref_recs, _ = load_dump_dir(ref_dir)
+    alt_hdrs, alt_recs, _ = load_dump_dir(alt_dir)
+    if ref_hdrs[0].tap_layers != alt_hdrs[0].tap_layers or len(ref_recs) != len(alt_recs):
+        raise ValueError("noise-floor dumps do not match the parity reference")
+    tap_layers = ref_hdrs[0].tap_layers
+    per_layer: dict[int, list[np.ndarray]] = {lid: [] for lid in tap_layers}
+    gold, cand = [], []
+    for a, b in zip(ref_recs, alt_recs):
+        if not np.array_equal(a.token_ids, b.token_ids):
+            raise ValueError(f"noise-floor token_ids mismatch on seq_id={a.seq_id}")
+        for slot, lid in enumerate(tap_layers):
+            per_layer[lid].append(rowwise_cosine(a.taps_f32[:, slot, :], b.taps_f32[:, slot, :]))
+        if a.num_scored > 0:
+            gold.append(a.final_hidden_f32)
+            cand.append(b.final_hidden_f32)
+    kls, top1, _, _ = compute_logits_kld_streaming(np.concatenate(gold), np.concatenate(cand), lm_head_path,
+                                                   ref_hdrs[0].hidden_size)
+    return {
+        "reference": "forward_chunk(B=8) vs forward_chunk(B=1)",
+        "mean_kld": float(np.mean(kls)),
+        "top1_pct": 100.0 * top1 / max(1, int(kls.size)),
+        "taps_mean_cos": {str(lid): float(np.mean(np.concatenate(per_layer[lid]))) for lid in tap_layers},
+    }
+
+
 def run_live_parity(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="extensa_step0_parity_") as td:
         tmp = Path(td)
@@ -636,8 +667,13 @@ def run_live_parity(args: argparse.Namespace) -> int:
 
         pf_cmd = base_cmd + ["--output", str(pf_dir), "--dump-lm-head", str(lm_head_path)]
         dec_cmd = base_cmd + ["--output", str(dec_dir), "--parity-decode"]
+        runs = [("prefill", pf_cmd), ("parity-decode", dec_cmd)]
+        floor_dir = tmp / "decode_b1"
+        if args.noise_floor:
+            runs.append(("parity-decode B=1", base_cmd + ["--output", str(floor_dir), "--parity-decode",
+                                                          "--parity-chunk", "1"]))
 
-        for label, cmd in (("prefill", pf_cmd), ("parity-decode", dec_cmd)):
+        for label, cmd in runs:
             print(f"[step0] running {label}: {' '.join(cmd)}", file=sys.stderr)
             proc = subprocess.run(cmd, check=False)
             if proc.returncode != 0:
@@ -647,6 +683,9 @@ def run_live_parity(args: argparse.Namespace) -> int:
         layers = [int(x) for x in args.layers.split(",") if x.strip()]
         passed, report = verify_parity(pf_dir, dec_dir, lm_head_path, args.kld_limit, args.cos_limit,
                                        expected_layers=layers)
+        if args.noise_floor:
+            # Informational only: the hard gate above is unchanged.
+            report["noise_floor"] = measure_noise_floor(dec_dir, floor_dir, lm_head_path)
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))
@@ -770,7 +809,10 @@ def main() -> int:
     ap.add_argument("--kv-mode", choices=["auto", "int8", "int4"], default="int8")
     ap.add_argument("--layers", default="19,23,27,31,35", help="Tap layers CSV")
     ap.add_argument("--tap-dtype", choices=["fp8", "bf16"], default="fp8")
-    ap.add_argument("--fp8-tc", type=int, choices=[0, 1], default=1, help="Pass --fp8-tc 0|1 to dump-hidden")
+    ap.add_argument("--fp8-tc", type=int, choices=[0, 1], default=0,
+                    help="Pass --fp8-tc 0|1 to dump-hidden (default 0, BF16 dense prefill)")
+    ap.add_argument("--noise-floor", action="store_true",
+                    help="Also dump a forward_chunk(B=1) reference and report the decode B=1 vs B=8 floor")
     ap.add_argument("--kld-limit", type=float, default=DEFAULT_KLD_LIMIT, help="Hard mean KLD ceiling (default 0.005)")
     ap.add_argument("--cos-limit", type=float, default=DEFAULT_COS_LIMIT, help="Hard tap cosine floor (default 0.999)")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path")

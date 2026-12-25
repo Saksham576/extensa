@@ -2808,7 +2808,6 @@ moe_plan_route_batch_kernel(const int32_t* __restrict__ router_ids,
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
-    __shared__ uint32_t s_tot_p;
 
     const uint32_t e = threadIdx.x;
     const uint32_t total_pairs = batch * 8u;
@@ -2818,19 +2817,21 @@ moe_plan_route_batch_kernel(const int32_t* __restrict__ router_ids,
     }
     if (e == 0u) {
         s_num_u = 0u;
-        s_tot_p = 0u;
     }
     const int32_t slot = layer_expert_to_slot[e];
     __syncthreads();
 
+    uint32_t cnt = 0u;
     if (slot >= 0) {
-        uint32_t cnt = 0u;
         for (uint32_t i = 0u; i < total_pairs; ++i) {
             if (s_ids[i] == static_cast<int32_t>(e)) ++cnt;
         }
+    }
+    uint32_t u = 0u, base = 0u, num_u = 0u, tot_p = 0u;
+    ::extensa::ops::detail::moe_plan_claim_scan256(cnt, u, base, num_u, tot_p);
+    if (e == 0u) s_num_u = num_u;
+    if (slot >= 0) {
         if (cnt > 0u) {
-            const uint32_t u = atomicAdd(&s_num_u, 1u);
-            uint32_t base = atomicAdd(&s_tot_p, cnt);
             out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
             out_unique_off[u] = base;
             out_unique_cnt[u] = cnt;
@@ -2888,7 +2889,6 @@ moe_router_top8_gate_q8_plan_batch_kernel(const float* __restrict__ router_logit
         __shared__ int32_t s_ids[64];
         __shared__ float s_w[64];
         __shared__ uint32_t s_num_u;
-        __shared__ uint32_t s_tot_p;
 
         const uint32_t b = tid >> 5;
         const uint32_t lane = tid & 31u;
@@ -2945,19 +2945,22 @@ moe_router_top8_gate_q8_plan_batch_kernel(const float* __restrict__ router_logit
         if (layer_expert_to_slot != nullptr) {
             if (tid == 0u) {
                 s_num_u = 0u;
-                s_tot_p = 0u;
             }
             const int32_t slot = layer_expert_to_slot[tid];
             __syncthreads();
             const uint32_t total_pairs = batch * 8u;
+            uint32_t cnt = 0u;
             if (slot >= 0) {
-                uint32_t cnt = 0u;
                 for (uint32_t i = 0u; i < total_pairs; ++i) {
                     if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
                 }
+            }
+            // Deterministic ascending-expert claim (was a scheduling-dependent shared atomicAdd).
+            uint32_t u = 0u, base = 0u, num_u = 0u, tot_p = 0u;
+            ::extensa::ops::detail::moe_plan_claim_scan256(cnt, u, base, num_u, tot_p);
+            if (tid == 0u) s_num_u = num_u;
+            if (slot >= 0) {
                 if (cnt > 0u) {
-                    const uint32_t u = atomicAdd(&s_num_u, 1u);
-                    uint32_t base = atomicAdd(&s_tot_p, cnt);
                     out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
                     out_unique_off[u] = base;
                     out_unique_cnt[u] = cnt;
@@ -3270,11 +3273,9 @@ moe_router_top8_q8_plan_publish_kernel(const float* __restrict__ router_logits,
         __shared__ alignas(16) int32_t s_ids[64];
         __shared__ alignas(16) float s_w[64];
         __shared__ uint32_t s_num_u;
-        __shared__ uint32_t s_tot_p;
 
         if (tid == 0u) {
             s_num_u = 0u;
-            s_tot_p = 0u;
         }
         const int32_t slot = layer_expert_to_slot[tid];
 
@@ -3335,14 +3336,18 @@ moe_router_top8_q8_plan_publish_kernel(const float* __restrict__ router_logits,
 
         // Phase 2: Exact device route planner directly over s_ids/s_w in SMEM
         const uint32_t total_pairs = batch * 8u;
+        uint32_t cnt = 0u;
         if (slot >= 0) {
-            uint32_t cnt = 0u;
             for (uint32_t i = 0u; i < total_pairs; ++i) {
                 if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
             }
+        }
+        // Deterministic ascending-expert claim (was a scheduling-dependent shared atomicAdd).
+        uint32_t u = 0u, base = 0u, num_u = 0u, tot_p = 0u;
+        ::extensa::ops::detail::moe_plan_claim_scan256(cnt, u, base, num_u, tot_p);
+        if (tid == 0u) s_num_u = num_u;
+        if (slot >= 0) {
             if (cnt > 0u) {
-                const uint32_t u = atomicAdd(&s_num_u, 1u);
-                uint32_t base = atomicAdd(&s_tot_p, cnt);
                 out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
                 out_unique_off[u] = base;
                 out_unique_cnt[u] = cnt;

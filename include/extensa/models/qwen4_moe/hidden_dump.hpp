@@ -140,6 +140,7 @@ struct HiddenDumpRequest {
     std::vector<uint32_t> scored_positions;  // sorted ascending sequence-global indices in [0, seq_len)
     bool tap_fp8{true};                      // true = FP8 E4M3 + F32 per-(tok,tap) scale; false = BF16
     bool parity_decode_b8{false};            // true = run forward_chunk(B<=8) across entire sequence
+    uint32_t parity_chunk{8u};               // forward_chunk width for parity_decode_b8 (1..8; 1 = B=1 noise floor)
 };
 
 struct HiddenDumpOutput {

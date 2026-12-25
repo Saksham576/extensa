@@ -39,7 +39,7 @@ Conventions:
 |---|---|---|---|
 | `EXTENSA_MAX_PREFILL_BATCH` | 16384 | Largest prefill megabatch in tokens (values from 256 up to 16384). | `src/models/qwen4_moe/engine_prefill_cache.cpp` |
 | `EXTENSA_PREFILL_CPU_SHARE` | auto-tuned | Fraction of prefill MoE work sent to the CPU, clamped to 0.0–1.0. | `src/models/qwen4_moe/engine_internal.hpp` |
-| `EXTENSA_PREFILL_FP8_TC` | on for `sm_89`+ | `=0` disables FP8 tensor-core prefill GEMMs. Cannot enable them below `sm_89`. | `src/ops/gemm.cu` |
+| `EXTENSA_PREFILL_FP8_TC` | on for `sm_89`+ (`dump-hidden`: set from `--fp8-tc`, default `0`) | `=0` disables FP8 tensor-core prefill GEMMs. Cannot enable them below `sm_89`. `dump-hidden` overrides it from `--fp8-tc` (BF16 dense by default, which is closer to the BF16 model). | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP8_FAST_ACCUM` | on | Boolean. Uses cuBLASLt FP8 fast accumulation in prefill. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP4_TC` | on for `sm_100`+ (`dump-hidden`: forced off) | `=0` disables FP4 tensor-core grouped MoE prefill kernels. Needs a CUDA toolkit with FP4 support. `dump-hidden` unconditionally forces it to `0` (W4A16 MoE prefill). | `src/ops/gemv_moe_nvfp4_prefill.cu`, `include/extensa/models/qwen4_moe/hidden_dump.hpp` |
 | `EXTENSA_DETERMINISTIC_PREFILL` | off (`dump-logits`, `dump-hidden`: on) | Boolean, read at engine init. On all-VRAM GPUs, batched prefill sums routed-expert outputs exactly in fixed point, so repeat runs give identical bits instead of float-atomic order noise. Costs 16 KiB/token of prefill scratch and about 13% prefill speed on the RTX 5090. `dump-logits` enables it unless set to `0`; `dump-hidden` forces it on. | `src/models/qwen4_moe/engine_init.cpp`, `src/main.cpp` |

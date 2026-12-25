@@ -3790,4 +3790,136 @@ void test_real_qwen4_idle_think_compact() {
     std::printf("REAL QWEN4 IDLE-COMPACT GPU VERIFICATION PASSED!\n");
 }
 
+
+// dump-hidden Step-0 parity on the real model (prefill vs forward_chunk(B=8) decode).
+//  1. Parity decode is bit-identical run to run (the device route planners used to claim unique-expert slots with a
+//     shared atomicAdd, and the stream8 down kernels accumulate in that order, so decode differed run to run).
+//  2. A < 96-token sequence (dump-hidden tail path) is bit-identical to the parity reference (tails used to run
+//     B = 16 chunks on the float-atomic grouped MoE path).
+//  3. GPU prefill rows stay within 2x the decode B=1 vs B=8 noise floor at every tap. Exact parity is not
+//     attainable there: top-8 routing turns any rounding difference (even decode B=1 vs B=8) into occasional
+//     expert swaps, so the floor-relative bound is what separates a real bug (wrong tap point, wrong state math)
+//     from routing noise.
+void test_real_qwen4_dump_hidden_parity() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    } else if (const char* home = compat::user_home_dir(); home && home[0] != '\0') {
+        model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
+        std::printf("[SKIP] real_qwen4_dump_hidden_parity (set EXTENSA_TEST_MODEL_DIR to enable)\n");
+        return;
+    }
+    // Same numerics guards as the dump-hidden CLI (W4A16 MoE prefill, deterministic, BF16 dense), restored on exit.
+    struct EnvRestore {
+        const char* key;
+        bool had;
+        std::string val;
+        explicit EnvRestore(const char* k) : key(k), had(std::getenv(k) != nullptr), val(had ? std::getenv(k) : "") {}
+        ~EnvRestore() { (void) set_process_env_var(key, had ? val.c_str() : ""); }
+    };
+    const EnvRestore env_fp4("EXTENSA_PREFILL_FP4_TC"), env_fp8("EXTENSA_PREFILL_FP8_TC"),
+        env_det("EXTENSA_DETERMINISTIC_PREFILL");
+    EXTENSA_ASSERT(enforce_dump_hidden_env(/*fp8_tc=*/false));
+
+    std::string err;
+    DeviceInfo dev{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+    Qwen4Weights w;
+    w.q4_kv = false;
+    EXTENSA_ASSERT_MSG(w.load(model_dir, dev, 4096u, /*direct_ple=*/false, err, 0ull, /*defer_expert_cache=*/true),
+                       err.c_str());
+    Qwen4Engine eng;
+    EXTENSA_ASSERT_MSG(eng.init(&w, 4096u, err, nullptr, 64, 16, /*q4_kv=*/false), err.c_str());
+
+    const std::vector<uint32_t> taps{19u, 23u, 27u, 31u, 35u};
+    auto make_tokens = [](uint32_t n, uint32_t seed) {
+        std::vector<int32_t> ids(n);
+        uint32_t x = seed;
+        for (auto& id : ids) {
+            x = x * 1664525u + 1013904223u;
+            id = static_cast<int32_t>(100u + (x >> 8) % 29900u);
+        }
+        return ids;
+    };
+    auto run = [&](const std::vector<int32_t>& ids, bool parity, uint32_t chunk) {
+        HiddenDumpRequest req{};
+        req.tap_layers = taps;
+        req.tap_fp8 = false;
+        req.parity_decode_b8 = parity;
+        req.parity_chunk = chunk;
+        req.scored_positions.resize(ids.size());
+        for (uint32_t i = 0u; i < ids.size(); ++i) req.scored_positions[i] = i;
+        HiddenDumpOutput out{};
+        EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+        EXTENSA_ASSERT_MSG(eng.forward_batch_dump_hidden(ids.data(), static_cast<uint32_t>(ids.size()), req, out, err),
+                           err.c_str());
+        return out;
+    };
+    auto bf16_to_f32 = [](uint16_t v) {
+        const uint32_t u = static_cast<uint32_t>(v) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    // Mean cosine per tap between two dumps of the same sequence.
+    auto tap_mean_cos = [&](const HiddenDumpOutput& a, const HiddenDumpOutput& b) {
+        constexpr uint32_t H = Qwen4A3BShape::kHiddenSize;
+        std::vector<double> mean(taps.size(), 0.0);
+        for (uint32_t t = 0u; t < a.tap_span_len; ++t) {
+            for (uint32_t k = 0u; k < taps.size(); ++k) {
+                const size_t row = (static_cast<size_t>(t) * taps.size() + k) * H;
+                double ab = 0.0, aa = 0.0, bb = 0.0;
+                for (uint32_t i = 0u; i < H; ++i) {
+                    const double x = bf16_to_f32(a.taps_bf16[row + i]);
+                    const double y = bf16_to_f32(b.taps_bf16[row + i]);
+                    ab += x * y;
+                    aa += x * x;
+                    bb += y * y;
+                }
+                mean[k] += ab / (std::sqrt(aa * bb) + 1e-30);
+            }
+        }
+        for (auto& m : mean) m /= std::max<uint32_t>(1u, a.tap_span_len);
+        return mean;
+    };
+
+    // 1. Decode determinism (B = 8 parity reference, twice).
+    const auto ids_long = make_tokens(112u, 20261225u);
+    const auto dec8_a = run(ids_long, true, 8u);
+    const auto dec8_b = run(ids_long, true, 8u);
+    EXTENSA_ASSERT_MSG(dec8_a.taps_bf16 == dec8_b.taps_bf16 && dec8_a.final_hidden_bf16 == dec8_b.final_hidden_bf16,
+                       "parity decode (forward_chunk B=8) is not bit-identical run to run");
+
+    // 2. Tail path (< 96 tokens) vs parity decode: bit-identical, so tap cos == 1 and logit KLD == 0.
+    const auto ids_short = make_tokens(64u, 7u);
+    const auto pf_short = run(ids_short, false, 8u);
+    const auto dec_short = run(ids_short, true, 8u);
+    EXTENSA_ASSERT(pf_short.gpu_prefill_rows == 0u && pf_short.chunk_rows == 64u);
+    EXTENSA_ASSERT_MSG(pf_short.taps_bf16 == dec_short.taps_bf16 &&
+                       pf_short.final_hidden_bf16 == dec_short.final_hidden_bf16,
+                       "dump-hidden tail rows differ from the parity-decode reference");
+    for (const double c : tap_mean_cos(pf_short, dec_short)) EXTENSA_ASSERT(c >= 0.999);
+
+    // 3. GPU prefill vs the decode noise floor.
+    const auto pf_long = run(ids_long, false, 8u);
+    if (pf_long.gpu_prefill_rows == 0u) {
+        std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail exact; no GPU prefill on this GPU)\n");
+        return;
+    }
+    const auto dec1 = run(ids_long, true, 1u);
+    const auto floor_cos = tap_mean_cos(dec8_a, dec1);
+    const auto pf_cos = tap_mean_cos(pf_long, dec8_a);
+    for (size_t k = 0; k < taps.size(); ++k) {
+        const double floor_gap = 1.0 - floor_cos[k];
+        const double pf_gap = 1.0 - pf_cos[k];
+        std::printf("  tap %u: prefill vs B=8 cos %.5f | B=1 vs B=8 floor %.5f\n", taps[k], pf_cos[k], floor_cos[k]);
+        EXTENSA_ASSERT_MSG(pf_gap <= 2.0 * floor_gap + 0.002, "prefill tap diverges beyond 2x the decode noise floor");
+    }
+    std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail bit-exact; prefill within 2x decode floor)\n");
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE

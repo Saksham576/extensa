@@ -2238,6 +2238,44 @@ static void test_phase14b_spec_decode_fuse() {
             EXTENSA_ASSERT(id0 == id1);
             EXTENSA_ASSERT(nu0 == nu1);
             for (size_t i = 0; i < w0.size(); ++i) EXTENSA_ASSERT(std::fabs(w0[i] - w1[i]) < 1e-6f);
+
+            // Deterministic plan: the decode down kernels accumulate each token's routed output in unique-list
+            // order, so both planners must emit exactly the CPU reference (ascending resident expert id,
+            // prefix-sum offsets, pairs in token order), not a scheduling-dependent atomicAdd claim order.
+            std::vector<uintptr_t> ref_us;
+            std::vector<uint32_t> ref_uo, ref_uc, ref_pt;
+            std::vector<float> ref_pw;
+            for (uint32_t e = 0; e < 256u; ++e) {
+                if (he2s[e] < 0) continue;
+                uint32_t cnt = 0u;
+                for (uint32_t i = 0; i < B * 8u; ++i) {
+                    if (id0[i] != static_cast<int32_t>(e)) continue;
+                    ref_pt.push_back(i >> 3);
+                    ref_pw.push_back(w0[i]);
+                    ++cnt;
+                }
+                if (cnt == 0u) continue;
+                ref_us.push_back(reinterpret_cast<uintptr_t>(fake_base) + static_cast<uintptr_t>(he2s[e]) * 1024u);
+                ref_uo.push_back(static_cast<uint32_t>(ref_pt.size()) - cnt);
+                ref_uc.push_back(cnt);
+            }
+            EXTENSA_ASSERT(nu0 == ref_us.size());
+            const size_t np = ref_pt.size();
+            for (int k = 0; k < 2; ++k) {
+                std::vector<uintptr_t> us(nu0);
+                std::vector<uint32_t> uo(nu0), uc(nu0), pt(np);
+                std::vector<float> pw(np);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(us.data(), k ? d_us1 : d_us0, us.size() * 8ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(uo.data(), k ? d_uo1 : d_uo0, uo.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(uc.data(), k ? d_uc1 : d_uc0, uc.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(pt.data(), k ? d_pt1 : d_pt0, pt.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(pw.data(), k ? d_pw1 : d_pw0, pw.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT(us == ref_us);
+                EXTENSA_ASSERT(uo == ref_uo);
+                EXTENSA_ASSERT(uc == ref_uc);
+                EXTENSA_ASSERT(pt == ref_pt);
+                for (size_t i = 0; i < np; ++i) EXTENSA_ASSERT(std::fabs(pw[i] - ref_pw[i]) < 1e-6f);
+            }
         }
 
         // 4c. MoE combine + post_residual + optional next RMSNorm across B={1,8,16} & all gpu/cpu mask patterns

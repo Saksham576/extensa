@@ -1918,7 +1918,6 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
-    __shared__ uint32_t s_tot_p;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;   // 0..7
@@ -1931,7 +1930,6 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     if (early_trigger) ::extensa::pdl_trigger();
     if (tid == 0u) {
         s_num_u = 0u;
-        s_tot_p = 0u;
     }
 
     // Phase 1: Exact warp-per-token top-8 softmax + renormalize (bit-exact with moe_router_top8_kernel!)
@@ -1993,14 +1991,18 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
 
     // Phase 2: Exact device route planner directly over s_ids/s_w in SMEM (zero global reload!)
     const uint32_t total_pairs = batch * 8u;
+    uint32_t cnt = 0u;
     if (slot >= 0) {
-        uint32_t cnt = 0u;
         for (uint32_t i = 0u; i < total_pairs; ++i) {
             if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
         }
+    }
+    // Deterministic ascending-expert claim (was a scheduling-dependent shared atomicAdd).
+    uint32_t u = 0u, base = 0u, num_u = 0u, tot_p = 0u;
+    ::extensa::ops::detail::moe_plan_claim_scan256(cnt, u, base, num_u, tot_p);
+    if (tid == 0u) s_num_u = num_u;
+    if (slot >= 0) {
         if (cnt > 0u) {
-            const uint32_t u = atomicAdd(&s_num_u, 1u);
-            uint32_t base = atomicAdd(&s_tot_p, cnt);
             out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
             out_unique_off[u] = base;
             out_unique_cnt[u] = cnt;

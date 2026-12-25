@@ -174,7 +174,8 @@ void print_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa dump-hidden <model_dir> (--input PATH | --prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --output DIR\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--shard-tokens N]\n"
-        "                      [--layers 19,23,27,31,35] [--tap-dtype fp8|bf16] [--fp8-tc 1|0] [--parity-decode] [--dump-lm-head FILE.bf16]\n"
+        "                      [--layers 19,23,27,31,35] [--tap-dtype fp8|bf16] [--fp8-tc 0|1] [--parity-decode [--parity-chunk 1..8]]\n"
+        "                      [--dump-lm-head FILE.bf16]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
@@ -277,7 +278,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
         "--model", "--input", "--tokens-jsonl", "--output", "--out-dir", "--shard-tokens", "--layers", "--tap-dtype",
-        "--fp8-tc", "--dump-lm-head",
+        "--fp8-tc", "--parity-chunk", "--dump-lm-head",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -1306,6 +1307,7 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
                           bool tap_fp8,
                           bool fp8_tc,
                           bool parity_decode,
+                          uint32_t parity_chunk,
                           uint32_t ctx_tokens,
                           bool q4_kv,
                           bool direct_ple,
@@ -1487,6 +1489,7 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
         req.scored_positions = rec.scored_positions;
         req.tap_fp8 = tap_fp8;
         req.parity_decode_b8 = parity_decode;
+        req.parity_chunk = parity_chunk;
         HiddenDumpOutput out{};
         if (!eng.forward_batch_dump_hidden(rec.token_ids.data(), static_cast<uint32_t>(rec.token_ids.size()),
                                            req, out, err)) {
@@ -1536,6 +1539,7 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     mfs << "  \"forced_prefill_fp4_tc\": 0,\n";
     mfs << "  \"forced_deterministic_prefill\": 1,\n";
     mfs << "  \"prefill_fp8_tc\": " << (fp8_tc ? 1 : 0) << ",\n";
+    if (parity_decode) mfs << "  \"parity_chunk\": " << parity_chunk << ",\n";
     mfs << "  \"flags\": " << shard_flags << ",\n";
     mfs << "  \"tap_layers\": [";
     for (size_t i = 0u; i < tap_layers.size(); ++i) {
@@ -2043,8 +2047,12 @@ int main(int argc, char** argv) {
     bool dump_layers_set = false;
     bool dump_tap_fp8 = true;
     bool dump_tap_dtype_set = false;
-    bool dump_fp8_tc = true;
+    // BF16 dense prefill by default: FP8 tensor-core dense GEMMs measurably raise KLD vs the BF16 gold
+    // (0.027 vs 0.019 on the KLD gate corpus), and dump-hidden shards are offline training data.
+    bool dump_fp8_tc = false;
     bool dump_fp8_tc_set = false;
+    uint32_t dump_parity_chunk = 8u;
+    bool dump_parity_chunk_set = false;
     bool dump_parity_decode = false;
     bool dump_shard_tokens_set = false;
 
@@ -2276,6 +2284,12 @@ int main(int argc, char** argv) {
             dump_fp8_tc_set = true;
         } else if (a == "--parity-decode") {
             dump_parity_decode = true;
+        } else if (a == "--parity-chunk" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], dump_parity_chunk, 1u, 8u)) {
+                std::fprintf(stderr, "invalid --parity-chunk (expected 1..8)\n");
+                return 2;
+            }
+            dump_parity_chunk_set = true;
         } else {
             std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
             return 2;
@@ -2307,9 +2321,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if ((!dump_input_jsonl.empty() || !dump_output_dir.empty() || !dump_lm_head_path.empty() ||
-         dump_shard_tokens_set || dump_layers_set || dump_tap_dtype_set || dump_fp8_tc_set || dump_parity_decode) &&
+         dump_shard_tokens_set || dump_layers_set || dump_tap_dtype_set || dump_fp8_tc_set || dump_parity_decode ||
+         dump_parity_chunk_set) &&
         cmd != "dump-hidden") {
-        std::fprintf(stderr, "error: dump-hidden flags (--input/--output/--shard-tokens/--layers/--tap-dtype/--fp8-tc/--parity-decode/--dump-lm-head) are only valid for dump-hidden\n");
+        std::fprintf(stderr, "error: dump-hidden flags (--input/--output/--shard-tokens/--layers/--tap-dtype/--fp8-tc/--parity-decode/--parity-chunk/--dump-lm-head) are only valid for dump-hidden\n");
         return 2;
     }
     if (cmd == "dump-hidden" && model_dir.empty()) {
@@ -2380,6 +2395,7 @@ int main(int argc, char** argv) {
     (void) dump_tap_fp8;
     (void) dump_fp8_tc;
     (void) dump_parity_decode;
+    (void) dump_parity_chunk;
 #endif
     extensa::ExpertStoreOptions expert_store;
     {
@@ -2495,7 +2511,7 @@ int main(int argc, char** argv) {
             }
             return cmd_dump_hidden_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied,
                                          dump_input_jsonl, prompt, pretokenized_ids, eff_out_dir, dump_lm_head_path,
-                                         dump_shard_tokens, tap_layers, dump_tap_fp8, dump_fp8_tc, dump_parity_decode,
+                                         dump_shard_tokens, tap_layers, dump_tap_fp8, dump_fp8_tc, dump_parity_decode, dump_parity_chunk,
                                          ctx_tokens, q4_kv, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {

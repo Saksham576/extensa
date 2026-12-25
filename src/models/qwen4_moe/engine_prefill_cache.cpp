@@ -256,13 +256,20 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
     base_sink.total_scored = num_scored;
     base_sink.dst_final_hidden_bf16 = out.final_hidden_bf16.empty() ? nullptr : out.final_hidden_bf16.data();
 
+    // Every forward_chunk in dump-hidden (the parity reference, <96-token tails and the no-GPU-prefill fallback)
+    // runs B <= 8 so it takes the deterministic stream8 MoE path. B = 9..16 uses the grouped fallback whose
+    // float atomicAdd down-projection differs run to run, which made tail rows disagree with the reference.
+    constexpr uint32_t kParityChunk = 8u;
     if (req.parity_decode_b8) {
+        if (req.parity_chunk == 0u || req.parity_chunk > kParityChunk) {
+            err = "dump-hidden parity_chunk must be in 1..8";
+            return false;
+        }
         if (!flush_deferred_borrowed_slots(err)) return false;
-        constexpr uint32_t kParityChunk = 8u;
         uint32_t off = 0u;
         while (off < count) {
             if (check_cancelled()) return false;
-            const uint32_t c = std::min<uint32_t>(kParityChunk, count - off);
+            const uint32_t c = std::min<uint32_t>(req.parity_chunk, count - off);
             HiddenDumpChunkSink sub = base_sink.sub_slice(off);
             if (!forward_chunk(token_ids + off, c, /*compute_last_logits=*/false, err,
                                false, false, nullptr, nullptr, nullptr, 0u, 0u,
@@ -317,7 +324,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
                 uint32_t sub_off = 0u;
                 while (sub_off < chunk) {
                     if (check_cancelled()) return false;
-                    const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, chunk - sub_off);
+                    const uint32_t c = std::min<uint32_t>(kParityChunk, chunk - sub_off);
                     HiddenDumpChunkSink sub = base_sink.sub_slice(off + sub_off);
                     if (!forward_chunk(token_ids + off + sub_off, c, /*compute_last_logits=*/false, err,
                                        false, false, nullptr, nullptr, nullptr, 0u, 0u,
@@ -337,7 +344,7 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
     uint32_t off = 0u;
     while (off < count) {
         if (check_cancelled()) return false;
-        const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, count - off);
+        const uint32_t c = std::min<uint32_t>(kParityChunk, count - off);
         HiddenDumpChunkSink sub = base_sink.sub_slice(off);
         if (!forward_chunk(token_ids + off, c, /*compute_last_logits=*/false, err,
                            false, false, nullptr, nullptr, nullptr, 0u, 0u,

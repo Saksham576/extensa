@@ -83,6 +83,7 @@ void test_b0_a2_pcie_link_calibration();
 void test_p1_ple_cache_layout();
 void test_idle_think_compact_gpu();
 void test_real_qwen4_idle_think_compact();
+void test_real_qwen4_dump_hidden_parity();
 #endif
 void test_platform_compat_and_async_store();
 void test_mxfp8_shared_expert_gpu();

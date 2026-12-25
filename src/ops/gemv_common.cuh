@@ -101,6 +101,51 @@ __device__ __forceinline__ float warp_reduce_max_abs_f32(float v) {
     return warp_reduce_max_abs_f32_shfl(v);
 }
 
+// Deterministic slot claim for the 256-thread device MoE route planners (thread e owns expert e).
+// Every thread of the CTA must call it with its routed-pair count (0 if the expert is not routed or not
+// resident). Returns u = number of experts below e with cnt > 0 and base = sum of cnt below e, so the unique
+// list is in ascending expert order. The decode down kernels accumulate each token's routed output in unique
+// order with fmaf, so the older shared-memory atomicAdd claim (scheduling-dependent order) made decode
+// output differ from run to run. Uses 2 x 8 words of shared scratch and ends with a barrier.
+__device__ __forceinline__ void moe_plan_claim_scan256(uint32_t cnt, uint32_t& u, uint32_t& base,
+                                                       uint32_t& num_u, uint32_t& total_pairs) {
+    __shared__ uint32_t s_scan_u[8];
+    __shared__ uint32_t s_scan_p[8];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t hit_mask = __ballot_sync(0xffffffffu, cnt > 0u);
+    const uint32_t u_in_warp = __popc(hit_mask & ((1u << lane) - 1u));
+    uint32_t incl = cnt;
+#pragma unroll
+    for (uint32_t d = 1u; d < 32u; d <<= 1) {
+        const uint32_t v = __shfl_up_sync(0xffffffffu, incl, d);
+        if (lane >= d) incl += v;
+    }
+    if (lane == 31u) {
+        s_scan_u[warp] = static_cast<uint32_t>(__popc(hit_mask));
+        s_scan_p[warp] = incl;
+    }
+    __syncthreads();
+    uint32_t u_off = 0u, p_off = 0u, u_all = 0u, p_all = 0u;
+#pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t wu = s_scan_u[w];
+        const uint32_t wp = s_scan_p[w];
+        if (w < warp) {
+            u_off += wu;
+            p_off += wp;
+        }
+        u_all += wu;
+        p_all += wp;
+    }
+    __syncthreads();
+    u = u_off + u_in_warp;
+    base = p_off + (incl - cnt);
+    num_u = u_all;
+    total_pairs = p_all;
+}
+
 __device__ __forceinline__ float warp_max(float v) {
     return warp_reduce_max_f32<true>(v);
 }

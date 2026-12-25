@@ -1662,12 +1662,24 @@ static void test_cli_flag_parsing(const char* argv0) {
 int main(int argc, char** argv) {
     bool cpu_only = false;
     bool real_compact_only = false;
+    bool real_dump_parity_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = true;
         } else if (std::strcmp(argv[i], "--real-compact") == 0) {
             real_compact_only = true;
+        } else if (std::strcmp(argv[i], "--real-dump-parity") == 0) {
+            real_dump_parity_only = true;
         }
+    }
+    if (real_dump_parity_only) {
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        test_real_qwen4_dump_hidden_parity();
+        return 0;
+#else
+        std::fprintf(stderr, "--real-dump-parity requires qwen4_moe\n");
+        return 1;
+#endif
     }
     if (real_compact_only) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -1782,6 +1794,7 @@ int main(int argc, char** argv) {
     test_real_qwen4_lora_adapter();
     test_real_qwen4_metadata_and_tokenizer();
     test_real_expert_store_parity();
+    test_real_qwen4_dump_hidden_parity();
 #endif
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;
