@@ -1444,6 +1444,8 @@ void test_http_transport_helpers() {
         socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
         EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
         EXTENSA_ASSERT(!is_client_disconnected(fds[0]));
+        // If read_http_request gives up early (e.g. a stale stop flag), fail instead of blocking forever on the reply.
+        extensa::compat::set_socket_timeout_ms(fds[1], SO_RCVTIMEO, 5000);
 
         std::string continue_reply;
         std::thread cli([&]() {
