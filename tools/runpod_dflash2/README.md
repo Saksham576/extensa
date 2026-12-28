@@ -42,7 +42,18 @@ without a matching `.ok`.
   expert/embedding arenas until its weights are on the GPU. Eight concurrent loads are about 143 GiB on top of
   the shared page cache and OOM a 128 GB pod. Loads are staggered in waves of `LOAD_WAVE_SIZE=2`. Only lower
   that to 1 if RAM is tight; never raise it on 128 GB.
-- **Image:** a CUDA ≥ 12.8 **devel** image, e.g. `runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04`.
+- **Image:** a CUDA ≥ 12.8 **devel** image with a modern userland: **GCC ≥ 13** (C++20
+  `std::atomic<shared_ptr>`) and **liburing ≥ 2.5** (`io_uring_sqe_set_data64` & friends). Ubuntu 24.04-based
+  images satisfy this. The older `runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` image does
+  **not** (GCC 11, liburing 2.1): on it, install `g++-13` (e.g. from `ppa:ubuntu-toolchain-r/test`), build
+  liburing from source (`github.com/axboe/liburing`), and check that `/usr/local/cuda` points at the installed
+  toolkit (the image's alternatives symlink can dangle).
+- **seccomp / io_uring:** container runtimes may block the `io_uring_setup` syscall (Docker's default seccomp
+  profile returns EPERM; the kernel itself may allow it). Extensa detects this at init, logs
+  `io_uring blocked (seccomp); using pread fallback`, and serves every store read via pread() — MtPool workers
+  included — so the pipeline still runs end to end. Prefill/PLE-heavy performance will not match an io_uring
+  host, though; for representative numbers use a pod whose runtime allows io_uring (seccomp unconfined) if the
+  provider offers it. `EXTENSA_IOURING_DISABLE=1` forces the pread path on any host for A/B comparison.
 - **Volume:** ≥ **1 TB** at `/workspace`. Stage 02 prints the exact dump estimate and refuses to start without the
   space. Container disk: 50 GB.
 

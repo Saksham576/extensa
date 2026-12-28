@@ -446,6 +446,16 @@ uint32_t desired_io_workers() {
     return std::clamp<uint32_t>(hw / 2u, 2u, 8u);
 }
 
+// EXTENSA_IOURING_DISABLE=1 forces the pread fallback on any host (A/B and testing). The automatic
+// trigger is a seccomp-blocked io_uring_setup (EPERM/ENOSYS/EOPNOTSUPP) at init time, handled in
+// IoUringStore::init and MtPool::worker_main.
+bool io_uring_disabled_env() {
+    if (const char* env = std::getenv("EXTENSA_IOURING_DISABLE"); env && env[0] == '1' && env[1] == '\0') {
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 struct IoUringStore::MtPool {
@@ -496,7 +506,7 @@ struct IoUringStore::MtPool {
     void worker_main(uint32_t wid) {
         io_uring ring{};
         bool ring_alive = false;
-        {
+        if (!io_uring_disabled_env()) {
             io_uring_params params{};
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
             params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
@@ -507,7 +517,7 @@ struct IoUringStore::MtPool {
             if (rc < 0) {
                 rc = io_uring_queue_init(qd, &ring, 0);
             }
-            if (rc < 0) {
+            if (rc < 0 && rc != -EPERM && rc != -ENOSYS && rc != -EOPNOTSUPP) {
                 init_failed.store(true, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(init_err_mu);
@@ -518,14 +528,16 @@ struct IoUringStore::MtPool {
                 init_ready.fetch_add(1u, std::memory_order_release);
                 return;
             }
-            ring_alive = true;
+            // EPERM/ENOSYS/EOPNOTSUPP (seccomp-blocked io_uring): ring_alive stays false and this worker
+            // serves its chunk via owner->pread_one in the loop below, same as the post-timeout path.
+            ring_alive = rc >= 0;
         }
 
         uint8_t* bounce_pool = nullptr;
         size_t bounce_bytes = 0u;
         bool fixed_buf = false;
         bool fixed_files = false;
-        if (direct_io) {
+        if (ring_alive && direct_io) {
             bounce_bytes = static_cast<size_t>(qd) * kMaxBounceBytes;
             void* p = nullptr;
             if (::posix_memalign(&p, kBlockAlign, bounce_bytes) != 0 || p == nullptr) {
@@ -546,7 +558,8 @@ struct IoUringStore::MtPool {
                 fixed_buf = true;
             }
         }
-        if (!fds.empty() && io_uring_register_files(&ring, fds.data(), static_cast<unsigned>(fds.size())) == 0) {
+        if (ring_alive && !fds.empty() &&
+            io_uring_register_files(&ring, fds.data(), static_cast<unsigned>(fds.size())) == 0) {
             fixed_files = true;
         }
 
@@ -843,7 +856,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
 
     ring_ = new io_uring{};
     int rc = -1;
-    {
+    const bool force_pread = io_uring_disabled_env();
+    if (!force_pread) {
         io_uring_params params{};
 #if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
         params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
@@ -857,50 +871,68 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
             rc = io_uring_queue_init(queue_depth, ring_, 0);
         }
     }
-    if (rc < 0) {
+    if (force_pread || rc == -EPERM || rc == -ENOSYS || rc == -EOPNOTSUPP) {
+        // Container seccomp profiles (Docker/Kubernetes defaults) reject the io_uring syscalls with EPERM
+        // even when the kernel allows them (kernel.io_uring_disabled=0); EXTENSA_IOURING_DISABLE=1 forces
+        // this path for A/B and tests. Keep the opened fds and serve every read path via pread() instead
+        // of failing the load; MtPool workers run in pread mode too (see worker_main). Any other init
+        // error still fails below.
+        delete ring_;
+        ring_ = nullptr;
+        queue_depth_ = queue_depth;
+        direct_io_ = actual_direct;
+        fallback_to_pread_ = true;
+        ++pread_fallback_events_;
+        std::fprintf(stderr,
+                     force_pread ? "[extensa] io_uring disabled via EXTENSA_IOURING_DISABLE; using pread fallback\n"
+                                 : "[extensa] io_uring blocked (seccomp); using pread fallback\n");
+    } else if (rc < 0) {
         delete ring_;
         ring_ = nullptr;
         err = std::string("io_uring_queue_init failed: ") + std::strerror(-rc);
         close();
         return false;
-    }
-    queue_depth_ = queue_depth;
-    direct_io_ = actual_direct;
-    pending_.resize(queue_depth_);
-    completed_.assign(queue_depth_, 0u);
+    } else {
+        queue_depth_ = queue_depth;
+        direct_io_ = actual_direct;
+        pending_.resize(queue_depth_);
+        completed_.assign(queue_depth_, 0u);
 
-    if (direct_io_) {
-        bounce_pool_bytes_ = static_cast<size_t>(queue_depth_) * kMaxBounceBytes;
-        void* p = nullptr;
-        if (::posix_memalign(&p, kBlockAlign, bounce_pool_bytes_) != 0 || p == nullptr) {
-            err = "posix_memalign failed for IoUringStore O_DIRECT bounce pool";
-            close();
-            return false;
+        if (direct_io_) {
+            bounce_pool_bytes_ = static_cast<size_t>(queue_depth_) * kMaxBounceBytes;
+            void* p = nullptr;
+            if (::posix_memalign(&p, kBlockAlign, bounce_pool_bytes_) != 0 || p == nullptr) {
+                err = "posix_memalign failed for IoUringStore O_DIRECT bounce pool";
+                close();
+                return false;
+            }
+            bounce_pool_ = static_cast<uint8_t*>(p);
+            iovec iov{bounce_pool_, bounce_pool_bytes_};
+            if (io_uring_register_buffers(ring_, &iov, 1u) == 0) {
+                fixed_buf_ = true;
+            }
         }
-        bounce_pool_ = static_cast<uint8_t*>(p);
-        iovec iov{bounce_pool_, bounce_pool_bytes_};
-        if (io_uring_register_buffers(ring_, &iov, 1u) == 0) {
-            fixed_buf_ = true;
+        if (!fds_.empty() && io_uring_register_files(ring_, fds_.data(), static_cast<unsigned>(fds_.size())) == 0) {
+            fixed_files_ = true;
         }
-    }
-    if (!fds_.empty() && io_uring_register_files(ring_, fds_.data(), static_cast<unsigned>(fds_.size())) == 0) {
-        fixed_files_ = true;
-    }
-    // Size bounded io-wq workers for IOSQE_ASYNC direct decode batches (~64-112 concurrent 4 KiB reads):
-    // btrfs/dm-crypt workers spend most of their time blocked on extent/NVMe I/O wait, so scaling up to
-    // logical core count (clamped [8, 24]) doubles NVMe queue fill without starving AVX-VNNI MoE threads.
-    {
-        uint32_t nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
-        if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
-            const int v = std::atoi(env);
-            if (v >= 1) nw = static_cast<uint32_t>(std::clamp(v, 1, 32));
+        // Size bounded io-wq workers for IOSQE_ASYNC direct decode batches (~64-112 concurrent 4 KiB reads):
+        // btrfs/dm-crypt workers spend most of their time blocked on extent/NVMe I/O wait, so scaling up to
+        // logical core count (clamped [8, 24]) doubles NVMe queue fill without starving AVX-VNNI MoE threads.
+        {
+            uint32_t nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
+            if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
+                const int v = std::atoi(env);
+                if (v >= 1) nw = static_cast<uint32_t>(std::clamp(v, 1, 32));
+            }
+            unsigned iowq_vals[2] = {nw, 0u};
+            (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
         }
-        unsigned iowq_vals[2] = {nw, 0u};
-        (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
     }
 
     // Pre-initialize multi-ring worker pool at load time (when queue_depth >= 128, i.e. real PLE store)
     // so zero io_uring_queue_init / register_buffers mmap_lock syscalls ever collide with Layer 0 cuBLASLt init!
+    // In pread-fallback mode the workers serve their chunks via pread() (worker_main), keeping large PLE
+    // prefill batches parallel instead of failing pool creation.
     if (queue_depth_ >= 128u && timeout_ms_ > 0u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
         std::string mt_err;
         (void) ensure_mt_pool(mt_err);
@@ -1059,9 +1091,11 @@ bool IoUringStore::wait_batch_mt(std::string& err) {
 }
 
 void IoUringStore::fallback_to_sync() {
-    io_uring_queue_exit(ring_);
-    delete ring_;
-    ring_ = nullptr;
+    if (ring_ != nullptr) {
+        io_uring_queue_exit(ring_);
+        delete ring_;
+        ring_ = nullptr;
+    }
     fixed_buf_ = false;
     fixed_files_ = false;
     fallback_to_pread_ = true;
@@ -1072,6 +1106,12 @@ void IoUringStore::fallback_to_sync() {
 // then consume both the original reads (including races) and the cancel CQEs.
 // This ring has a single issuer and never uses SQPOLL.
 void IoUringStore::cancel_and_drain(size_t submitted, size_t done) {
+    if (ring_ == nullptr) {
+        // pread-fallback mode never has in-flight ring requests to cancel.
+        active_reqs_ = nullptr;
+        active_count_ = 0;
+        return;
+    }
     size_t remaining = submitted - done;
     if (remaining && io_uring_sq_ready(ring_) == 0) {
         for (size_t i = 0; i < submitted; ++i) {
@@ -1113,7 +1153,14 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
     }
     if (count == 0) return true;
     if (!fallback_to_pread_ && timeout_ms_ == 0) fallback_to_sync();
-    if (fallback_to_pread_) return read_batch_pread(reqs, count, err);
+    if (fallback_to_pread_) {
+        // No working ring (seccomp-blocked io_uring at init, forced pread mode, or a runtime timeout that
+        // already tore the ring down): serve via pread(). Large batches stay parallel through the MT worker
+        // pool when one exists — its workers run in pread mode (worker_main) — mirroring the io_uring
+        // dispatch threshold below.
+        if (mt_pool_ != nullptr && count >= 512u) return submit_batch_mt(reqs, count, err);
+        return read_batch_pread(reqs, count, err);
+    }
     if (count >= 512u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
         std::string mt_err;
         if (ensure_mt_pool(mt_err)) return submit_batch_mt(reqs, count, err);

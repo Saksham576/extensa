@@ -1621,6 +1621,17 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 
     std::string err;
 
+    // Host mode probe: containers whose seccomp profile blocks io_uring (EPERM at io_uring_setup) now get
+    // a successful init in pread-fallback mode instead of a failure. Ring-specific assertions below only
+    // apply when a real ring was created; read-byte parity against `ref` is checked in EVERY mode.
+    bool uring_ok = true;
+    {
+        IoUringStore probe;
+        std::string perr;
+        EXTENSA_ASSERT_MSG(probe.init({tmp_path}, 16, false, perr), perr.c_str());
+        uring_ok = !probe.used_pread_fallback();
+    }
+
     // A. Happy path with configured env timeout
     compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "5000");
     // Compare split reads with both the synchronous API and the original file.
@@ -1643,22 +1654,35 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         check_split(1);
         check_split(16);
         check_split(reqs.size());
-        EXTENSA_ASSERT(!io.used_pread_fallback());
+        EXTENSA_ASSERT(io.used_pread_fallback() == !uring_ok);
 #ifndef _WIN32
-        // A second submission must not stomp the outstanding batch's slots.
-        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
-        EXTENSA_ASSERT(!io.submit_batch(reqs.data(), 1, err));
-        EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
-        EXTENSA_ASSERT(bufs == expected);
+        if (uring_ok) {
+            // A second submission must not stomp the outstanding batch's slots.
+            EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+            EXTENSA_ASSERT(!io.submit_batch(reqs.data(), 1, err));
+            EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+            EXTENSA_ASSERT(bufs == expected);
 
-        // An EOF failure must still drain all other CQEs before slot reuse.
-        const auto saved = reqs[0].file_offset;
-        reqs[0].file_offset = kFileBytes;
-        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
-        EXTENSA_ASSERT(!io.wait_batch(err));
-        reqs[0].file_offset = saved;
-        check_split(16);
-        EXTENSA_ASSERT(!io.used_pread_fallback());
+            // An EOF failure must still drain all other CQEs before slot reuse.
+            const auto saved = reqs[0].file_offset;
+            reqs[0].file_offset = kFileBytes;
+            EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+            EXTENSA_ASSERT(!io.wait_batch(err));
+            reqs[0].file_offset = saved;
+            check_split(16);
+            EXTENSA_ASSERT(!io.used_pread_fallback());
+        } else {
+            // pread-fallback mode: submissions complete synchronously, so there is no outstanding batch
+            // to stomp, and an EOF read fails at submit time instead of at wait time. Bytes still verified.
+            EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+            EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+            EXTENSA_ASSERT(bufs == expected);
+            const auto saved = reqs[0].file_offset;
+            reqs[0].file_offset = kFileBytes;
+            EXTENSA_ASSERT(!io.submit_batch(reqs.data(), 16, err));
+            reqs[0].file_offset = saved;
+            check_split(16);
+        }
 #endif
         EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
         io.close();  // Simulate abandoning a round before reaching the PLE layer.
@@ -1678,7 +1702,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         std::vector<std::vector<uint8_t>> bufs;
         build_requests(reqs, bufs);
         EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
-        EXTENSA_ASSERT(!io.used_pread_fallback() && io.pread_fallback_events() == 0u);
+        EXTENSA_ASSERT(io.used_pread_fallback() == !uring_ok);
+        EXTENSA_ASSERT(io.pread_fallback_events() == (uring_ok ? 0u : 1u));
         verify_buffers(reqs, bufs);
     }
 
@@ -1723,7 +1748,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         EXTENSA_ASSERT(::pipe(pfd) == 0);
         const std::string fd_path = "/proc/self/fd/" + std::to_string(pfd[0]);
         IoUringStore io;
-        if (io.init({fd_path, tmp_path}, 16, /*use_direct_io=*/false, err)) {
+        if (uring_ok && io.init({fd_path, tmp_path}, 16, /*use_direct_io=*/false, err)) {
             uint8_t dst[16]{};
             uint8_t file_dst[16]{};
             IoReadReq mixed[] = {{0u, 0u, 16u, dst}, {1u, 13u, 16u, file_dst}};
@@ -1811,7 +1836,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
                 for (bool sorted : {true, false}) {
                     prep_large(sorted);
                     EXTENSA_ASSERT_MSG(io.read_batch(large_reqs.data(), large_reqs.size(), err), err.c_str());
-                    EXTENSA_ASSERT(!io.used_pread_fallback());
+                    EXTENSA_ASSERT(io.used_pread_fallback() == !uring_ok);
                     check_large();
                 }
             }
@@ -1822,6 +1847,41 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         } else {
             compat::unset_env("EXTENSA_PLE_MT_URING");
         }
+
+#ifndef _WIN32
+        // F. Forced pread-fallback mode (EXTENSA_IOURING_DISABLE=1) — the mode seccomp-blocked containers
+        // auto-select. init must succeed, small reads go through synchronous pread, and large batches
+        // (>= 512) through the MtPool workers running in pread mode; all bytes must match the reference on
+        // any host, including ones where io_uring works.
+        {
+            const char* prev_workers = std::getenv("EXTENSA_IOURING_WORKERS");
+            const std::string saved_workers = prev_workers ? std::string(prev_workers) : std::string();
+            const bool had_workers = (prev_workers != nullptr);
+            compat::set_env("EXTENSA_IOURING_DISABLE", "1");
+            compat::set_env("EXTENSA_IOURING_WORKERS", "4");
+            for (bool try_direct : {false, true}) {
+                IoUringStore io;
+                EXTENSA_ASSERT_MSG(io.init({tmp_path, tmp_path2}, 256u, try_direct, err), err.c_str());
+                EXTENSA_ASSERT(io.used_pread_fallback());
+                std::vector<IoReadReq> reqs;
+                std::vector<std::vector<uint8_t>> bufs;
+                build_requests(reqs, bufs);
+                EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+                verify_buffers(reqs, bufs);
+                for (bool sorted : {true, false}) {
+                    prep_large(sorted);
+                    EXTENSA_ASSERT_MSG(io.read_batch(large_reqs.data(), large_reqs.size(), err), err.c_str());
+                    check_large();
+                }
+            }
+            compat::unset_env("EXTENSA_IOURING_DISABLE");
+            if (had_workers) {
+                compat::set_env("EXTENSA_IOURING_WORKERS", saved_workers.c_str());
+            } else {
+                compat::unset_env("EXTENSA_IOURING_WORKERS");
+            }
+        }
+#endif
         std::error_code ec2;
         std::filesystem::remove(tmp_path2, ec2);
     }
@@ -2207,6 +2267,8 @@ void test_platform_compat_and_async_store() {
         for (size_t i = 0; i < kNumReqs; ++i) {
             EXTENSA_ASSERT(std::memcmp(bufs[i].data(), golden.data() + offsets[i], lengths[i]) == 0);
         }
+        std::printf("[info] async store (direct=%d) mode: %s\n", static_cast<int>(try_direct),
+                    store.used_pread_fallback() ? "pread fallback (io_uring blocked)" : "io_uring");
     }
 
     std::error_code ec;
