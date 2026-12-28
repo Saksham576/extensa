@@ -8,7 +8,7 @@
 #              GEN_TIME_BUDGET_MIN (0 = none; caps TOTAL generation across both teachers via one shared
 #              deadline, GEN_DEADLINE_EPOCH pins it on resume), ALLOW_PARTIAL_GEN, LOAD_WAVE_SIZE (2),
 #              PARITY_TOKENS, TRAIN_ARGS, MAX_ANCHORS, LOSS_CHUNK, PAIRS, MAX_TOKENS, BASE_TOL_PCT,
-#              MIN_LORA_GAIN_PCT. See README.md.
+#              MIN_LORA_GAIN_PCT, MIN_FREE_GB (stage-00 disk guard, default 700). See README.md.
 for a in "$@"; do [[ "$a" == "--pilot" ]] && export PILOT=1; done
 STAGE=run-all
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"

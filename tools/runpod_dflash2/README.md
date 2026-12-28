@@ -82,6 +82,9 @@ Useful knobs:
 - `TRAIN_ARGS="--epochs 1.5"` passes extra flags to the trainer.
 - `MAX_ANCHORS` / `LOSS_CHUNK` set the memory knobs.
 - `PAIRS=2` sets the number of A/B quads per cell.
+- `MIN_FREE_GB=700` sets the stage-00 free-disk requirement; lower it on smaller pod disks (e.g. `400`
+  for a 600 GB disk running the 5M pilot). Stage 02 still enforces its own exact per-teacher dump
+  estimate, so this never risks a mid-dump disk exhaustion.
 - `BASE_TOL_PCT=2` sets the allowed base regression; `MIN_LORA_GAIN_PCT=1.0` sets the required LoRA-target
   gain (a >0% noise-level edge does not ship).
 

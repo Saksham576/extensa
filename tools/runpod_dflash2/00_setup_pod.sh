@@ -24,10 +24,15 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+# Disk guard for this stage. The 700 GB default sizes the full 25M run (weights ~30 GB + gen ~5 GB +
+# dumps ~500 GB + ckpts); a smaller pod disk running the 5M pilot (~120 GB total) can lower it via
+# MIN_FREE_GB. Stage 02 still enforces its own exact per-teacher dump estimate before dumping, so
+# lowering this never risks a mid-dump disk exhaustion.
+MIN_FREE_GB="${MIN_FREE_GB:-700}"
 N=$(detect_gpus)
 log "GPUs: $N x $(gpu_name); WORK_ROOT=$WORK_ROOT RUN_DIR=$RUN_DIR"
 mkd "$MODELS" "$(dirname "$PROMPTS")"
-require_free_gb "$WORK_ROOT" 700 "setup (weights ~30 GB + gen ~5 GB + dumps ~500 GB + ckpts)"
+require_free_gb "$WORK_ROOT" "$MIN_FREE_GB" "setup (MIN_FREE_GB=$MIN_FREE_GB; weights ~30 GB + gen ~5 GB + dumps + ckpts)"
 
 # ---------- deps ----------
 if [[ "$SKIP_APT" == "0" ]]; then
