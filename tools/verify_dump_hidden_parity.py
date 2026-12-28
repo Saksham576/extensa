@@ -477,11 +477,15 @@ def verify_parity(
     expect_lora_sha256: str | None = None,
     expect_kv_mode: str | None = None,
     noise_floor: dict | None = None,
+    expect_no_lora: bool = False,
+    catastrophic_cos: float = 0.85,
+    norm_ratio_range: tuple[float, float] = (0.8, 1.25),
 ) -> tuple[bool, dict]:
     pf_hdrs, pf_recs, pf_man = load_dump_dir(prefill_dir)
     dec_hdrs, dec_recs, dec_man = load_dump_dir(decode_dir)
     provenance = check_manifest_provenance(
-        {"prefill": pf_man, "decode": dec_man}, expect_lora_sha256=expect_lora_sha256, expect_kv_mode=expect_kv_mode
+        {"prefill": pf_man, "decode": dec_man}, expect_lora_sha256=expect_lora_sha256, expect_kv_mode=expect_kv_mode,
+        expect_no_lora=expect_no_lora,
     )
 
     # Every shard on both sides must carry the same ordered tap layers and hidden size.
@@ -583,6 +587,8 @@ def verify_parity(
     seq_lengths: list[int] = []
     seq_meta: list[dict] = []
     seq_tap_cos: dict[int, dict[int, np.ndarray]] = {}
+    norm_ratio_all: dict[int, list[np.ndarray]] = {lid: [] for lid in tap_layers}
+    bad_tap_rows: dict[int, int] = {lid: 0 for lid in tap_layers}
     row_offset = 0
 
     for idx, (pf, dec) in enumerate(zip(pf_recs, dec_recs)):
@@ -608,6 +614,11 @@ def verify_parity(
                 per_layer_cos_gpu[lid].append(cos)
             seq_taps_mean[str(lid)] = float(np.mean(cos)) if cos.size > 0 else 1.0
             seq_tap_cos.setdefault(pf.seq_id, {})[lid] = cos
+            pf_t = pf.taps_f32[:, slot, :]
+            n_pf = np.linalg.norm(pf_t, axis=-1)
+            n_dec = np.linalg.norm(dec.taps_f32[:, slot, :], axis=-1)
+            bad_tap_rows[lid] += int(np.sum(~np.isfinite(pf_t).all(axis=-1) | (n_pf == 0.0)))
+            norm_ratio_all[lid].append(n_pf / np.maximum(n_dec, 1e-30))
 
         seq_start = row_offset
         if pf.num_scored > 0:
@@ -734,9 +745,30 @@ def verify_parity(
     # sequences is not comparable. Gate like for like: on exactly the floor sequences, prefill-vs-B8 must
     # not drift further than B1-vs-B8 (times margin), per tap layer and in KLD; the whole subset must
     # still meet the absolute kld_cap and the top-1 gate.
+    # Global sanity over ALL sequences (never replaced by the floor-subset verdict): finite, non-zero prefill
+    # taps, prefill/decode norm ratio near 1, and an absolute catastrophic per-layer cosine floor.
+    global_layers: dict[str, dict] = {}
+    global_ok = True
+    for lid in tap_layers:
+        c_all = np.concatenate(per_layer_cos_all[lid]) if per_layer_cos_all[lid] else np.array([1.0])
+        nr = np.concatenate(norm_ratio_all[lid]) if norm_ratio_all[lid] else np.array([1.0])
+        nr = nr[np.isfinite(nr)] if np.isfinite(nr).any() else np.array([np.inf])
+        mean_c = float(np.mean(c_all)) if np.isfinite(c_all).all() else float("nan")
+        mean_nr = float(np.mean(nr))
+        ok = (bad_tap_rows[lid] == 0 and np.isfinite(mean_c) and mean_c >= catastrophic_cos
+              and norm_ratio_range[0] <= mean_nr <= norm_ratio_range[1])
+        global_ok = global_ok and ok
+        global_layers[str(lid)] = {"all_sequences_mean_cos": mean_c, "mean_norm_ratio": mean_nr,
+                                   "bad_rows": bad_tap_rows[lid], "pass": bool(ok)}
+    global_report = {"catastrophic_cos": catastrophic_cos, "norm_ratio_range": list(norm_ratio_range),
+                     "layers": global_layers, "pass": bool(global_ok)}
+
     paired_report = None
     if noise_floor is not None and not strict and kld_limit is None:
         floor_ids = {int(x["seq_id"]) for x in noise_floor.get("per_sequence", [])}
+        missing_f = floor_ids - set(seq_tap_cos)
+        if floor_ids and missing_f and len(missing_f) < len(floor_ids):
+            raise ValueError(f"noise-floor sequences {sorted(missing_f)} are not in the parity subset")
         f_rows = np.zeros(kls_all.size, dtype=bool)
         for sm in seq_meta:
             if sm["seq_id"] in floor_ids and sm["row_end"] > sm["row_start"]:
@@ -756,7 +788,7 @@ def verify_parity(
             ok = mean_f >= lim
             paired_taps_ok = paired_taps_ok and ok
             paired_layers[str(lid)] = {"prefill_vs_b8_cos": mean_f, "b1_vs_b8_cos": floor_c, "limit": lim, "pass": ok}
-        global_ok = mean_kld <= float(kld_cap)
+        kld_cap_ok = mean_kld <= float(kld_cap)
         paired_report = {
             "sequences": sorted(floor_ids),
             "scored_rows": int(np.sum(f_rows)),
@@ -766,13 +798,13 @@ def verify_parity(
             "kld_pass": f_kld <= f_kld_limit,
             "taps": paired_layers,
             "taps_pass": paired_taps_ok,
-            "global_kld_cap_pass": global_ok,
+            "global_kld_cap_pass": kld_cap_ok,
         }
         taps_pass = paired_taps_ok
-        kld_pass = paired_report["kld_pass"] and global_ok
+        kld_pass = paired_report["kld_pass"] and kld_cap_ok
         effective_kld_limit, kld_gate_mode = f_kld_limit, "paired_noise_floor"
 
-    passed = taps_pass and kld_pass and coverage_pass and top1_pass
+    passed = taps_pass and kld_pass and coverage_pass and top1_pass and global_ok
     report = {
         "pass": passed,
         "sequences": len(pf_recs),
@@ -792,6 +824,7 @@ def verify_parity(
         "min_top1_pct": None if min_top1_pct is None else float(min_top1_pct),
         "argmax_parity_pass": top1_pass,
         "paired_noise_floor": paired_report,
+        "global_taps": global_report,
         "provenance": provenance,
         "logits": {
             "scope": gated_scope,
@@ -1012,6 +1045,17 @@ def run_live_parity(args: argparse.Namespace) -> int:
             )
             floor_report = measure_noise_floor(floor_ref_dir, floor_dir, lm_head_path, gpu_prefill_seq_ids=gpu_seq_ids)
             floor_kld = floor_report["gpu_prefill_mean_kld"]
+            # The floor dumps must be the same adapter / KV mode as the gated dumps, over records of the subset.
+            _, fr_recs, fr_man = load_dump_dir(floor_ref_dir)
+            _, _, f1_man = load_dump_dir(floor_dir)
+            _, pf_recs_all, _ = load_dump_dir(pf_dir)
+            floor_report["provenance"] = check_manifest_provenance(
+                {"prefill": pf_man, "floor_b8": fr_man, "floor_b1": f1_man}, expect_lora_sha256=args.expect_lora_sha256,
+                expect_kv_mode=args.expect_kv_mode, expect_no_lora=args.expect_no_lora)
+            pf_tok = {r.seq_id: r.token_ids for r in pf_recs_all}
+            for r in fr_recs:
+                if r.seq_id not in pf_tok or not np.array_equal(pf_tok[r.seq_id], r.token_ids):
+                    raise ValueError(f"noise-floor seq_id={r.seq_id} is not an identical record of the parity subset")
         passed, report = verify_parity(
             pf_dir,
             dec_dir,
@@ -1027,6 +1071,8 @@ def run_live_parity(args: argparse.Namespace) -> int:
             noise_floor=floor_report if args.input_jsonl else None,
             expect_lora_sha256=args.expect_lora_sha256,
             expect_kv_mode=args.expect_kv_mode,
+            expect_no_lora=args.expect_no_lora,
+            catastrophic_cos=args.catastrophic_cos,
         )
         if floor_report is not None:
             report["noise_floor"] = floor_report
@@ -1034,7 +1080,8 @@ def run_live_parity(args: argparse.Namespace) -> int:
             report["corpus_subset"] = subset_info
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        summary = {k: report[k] for k in ("pass", "kld_gate_mode", "kld_limit", "argmax_parity_pass", "provenance")}
+        summary = {k: report[k] for k in ("pass", "kld_gate_mode", "kld_limit", "argmax_parity_pass", "provenance",
+                                          "global_taps", "paired_noise_floor")}
         summary["logits"] = {k: report["logits"][k] for k in ("mean_kld", "p95_kld", "top1_pct", "scored_rows")}
         summary["taps_mean_cos"] = {k: v["mean_cos"] for k, v in report["taps"].items()}
         summary["prefill_coverage_pass"] = report["prefill_coverage"]["pass"]
@@ -1047,16 +1094,20 @@ def check_manifest_provenance(
     *,
     expect_lora_sha256: str | None = None,
     expect_kv_mode: str | None = None,
+    expect_no_lora: bool = False,
 ) -> dict:
     """Every dump in a parity comparison must come from the same LoRA (by SHA-256) and KV mode.
+    expect_no_lora: base-teacher receipt; every manifest must record lora_sha256 = null.
 
     Raises ValueError on any mismatch, or when an expectation is set but a manifest lacks the field
     (dumps from builds before the provenance fields existed cannot prove which adapter they used).
     """
     seen: dict[str, dict] = {}
     for label, man in manifests.items():
+        if expect_no_lora and expect_lora_sha256 is not None:
+            raise ValueError("expect_no_lora contradicts expect_lora_sha256")
         if man is None:
-            if expect_lora_sha256 is not None or expect_kv_mode is not None:
+            if expect_lora_sha256 is not None or expect_kv_mode is not None or expect_no_lora:
                 raise ValueError(f"{label}: manifest.json missing; cannot verify LoRA / KV-mode provenance")
             continue
         sha = man.get("lora_sha256")
@@ -1064,6 +1115,8 @@ def check_manifest_provenance(
         if expect_lora_sha256 is not None:
             if not isinstance(sha, str) or sha.lower() != expect_lora_sha256.lower():
                 raise ValueError(f"{label}: manifest lora_sha256={sha!r} != expected {expect_lora_sha256!r}")
+        if expect_no_lora and ("lora_sha256" not in man or sha is not None):
+            raise ValueError(f"{label}: manifest lora_sha256={sha!r}; the base-teacher receipt requires null (no LoRA)")
         if expect_kv_mode is not None and kv != expect_kv_mode:
             raise ValueError(f"{label}: manifest kv_mode={kv!r} != expected {expect_kv_mode!r}")
         seen[label] = {"lora_sha256": sha, "kv_mode": kv, "lora_scale": man.get("lora_scale"),
@@ -1091,11 +1144,13 @@ def build_parity_jsonl_from_corpus(
     Keeps records in file order until token_budget is reached, plus (when present within the first
     max_scan records) one record >= long_threshold tokens so long-context prefill is exercised.
     Each record's scored positions are thinned to <= max_scored_per_seq evenly spaced ones so the
-    full-vocab KLD stays cheap; taps are still compared on every token.
+    full-vocab KLD stays cheap; taps are still compared on every token. tap_span_start is preserved (and
+    one cropped-tap record is pulled in when present) so the cropped-tap dump path is parity-tested too.
     """
     chosen: list[dict] = []
     tokens = 0
     have_long = False
+    have_cropped = False
     scanned = 0
     for path in inputs:
         with path.open(encoding="utf-8") as fh:
@@ -1112,21 +1167,32 @@ def build_parity_jsonl_from_corpus(
                 if n > max_seq_len:
                     raise ValueError(f"{path}: record id={rec.get('id')} has {n} tokens > --max-seq-len {max_seq_len}")
                 is_long = n >= long_threshold
-                want = tokens < token_budget or (is_long and not have_long)
+                span = int(rec.get("tap_span_start", 0) or 0)
+                if not 0 <= span < n:
+                    raise ValueError(f"{path}: record id={rec.get('id')} tap_span_start={span} outside [0, {n})")
+                is_cropped = span > 0
+                want = tokens < token_budget or (is_long and not have_long) or (is_cropped and not have_cropped)
                 if want:
                     pos = [i for i, v in enumerate(mask) if v]
+                    if pos and pos[0] < span:
+                        raise ValueError(f"{path}: record id={rec.get('id')} scores position {pos[0]} before "
+                                         f"tap_span_start {span}")
                     if len(pos) > max_scored_per_seq:
                         idx = np.linspace(0, len(pos) - 1, num=max_scored_per_seq).round().astype(int)
                         pos = [pos[i] for i in sorted(set(idx.tolist()))]
                     if pos:
                         keep = set(pos)
-                        chosen.append({"id": int(rec.get("id", scanned)), "input_ids": ids,
-                                       "scored_mask": [1 if i in keep else 0 for i in range(n)]})
+                        row = {"id": int(rec.get("id", scanned)), "input_ids": ids,
+                               "scored_mask": [1 if i in keep else 0 for i in range(n)]}
+                        if span:
+                            row["tap_span_start"] = span
+                        chosen.append(row)
                         tokens += n
                         have_long = have_long or is_long
-                if tokens >= token_budget and (have_long or scanned >= max_scan):
+                        have_cropped = have_cropped or is_cropped
+                if tokens >= token_budget and ((have_long and have_cropped) or scanned >= max_scan):
                     break
-        if tokens >= token_budget and (have_long or scanned >= max_scan):
+        if tokens >= token_budget and ((have_long and have_cropped) or scanned >= max_scan):
             break
     if not chosen:
         raise ValueError("no usable parity records found in --input-jsonl")
@@ -1134,7 +1200,8 @@ def build_parity_jsonl_from_corpus(
         for rec in chosen:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
     return {"sequences": len(chosen), "tokens": tokens, "longest": max(len(r["input_ids"]) for r in chosen),
-            "has_long_context": have_long, "scanned": scanned}
+            "has_long_context": have_long, "has_cropped_taps": have_cropped,
+            "cropped_records": sum(1 for r in chosen if r.get("tap_span_start")), "scanned": scanned}
 
 
 def run_commands(runs: list[tuple[str, list[str]]], gpus: list[str]) -> int:
@@ -1413,9 +1480,41 @@ def self_test() -> int:
             raise AssertionError("record > --max-seq-len must be rejected")
         except ValueError as e:
             assert "max-seq-len" in str(e)
+        # tap_span_start is preserved and a cropped-tap record is pulled in even past the budget.
+        with corpus.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": 200, "input_ids": [5] * 700, "scored_mask": [0] * 300 + [1] * 400,
+                                 "tap_span_start": 120}) + "\n")
+        info_c = build_parity_jsonl_from_corpus([corpus], sub, token_budget=600, max_seq_len=32768, max_scored_per_seq=16)
+        recs_c = {json.loads(x)["id"]: json.loads(x) for x in sub.read_text().splitlines()}
+        assert info_c["has_cropped_taps"] and recs_c[200]["tap_span_start"] == 120, info_c
+        assert "tap_span_start" not in recs_c[100]
+        bad_span = tmp / "bad_span.jsonl"
+        bad_span.write_text(json.dumps({"id": 1, "input_ids": [5] * 50, "scored_mask": [1] * 50, "tap_span_start": 10}))
+        try:
+            build_parity_jsonl_from_corpus([bad_span], sub, token_budget=10, max_seq_len=100, max_scored_per_seq=4)
+            raise AssertionError("scored positions before tap_span_start must be rejected")
+        except ValueError as e:
+            assert "before tap_span_start" in str(e)
+        # Base-teacher receipts: expect_no_lora demands lora_sha256 = null on every manifest.
+        man_base = {"lora_sha256": None, "kv_mode": "int4", "lora_scale": 1.0}
+        check_manifest_provenance({"a": man_base, "b": dict(man_base)}, expect_kv_mode="int4", expect_no_lora=True)
+        try:
+            check_manifest_provenance({"a": man_base, "b": dict(man_base, lora_sha256="ab" * 32)}, expect_no_lora=True)
+            raise AssertionError("expect_no_lora must reject an adapter")
+        except ValueError as e:
+            assert "requires null" in str(e)
+        # Global catastrophic gate: always reported, and fails on perturbed taps even with a loose paired floor.
+        assert rep_m["global_taps"]["pass"], rep_m["global_taps"]
+        _, rep_g = verify_parity(bad_tap_dir, dec_dir, lm_path, cos_limit=DEFAULT_COS_LIMIT, noise_floor={
+            "per_sequence": [{"seq_id": i} for i in bt_ids], "gpu_prefill_mean_kld": 10.0,
+            "taps_mean_cos": {str(l): 0.0 for l in rep_bt["tap_layers"]}}, noise_floor_margin=1.5, kld_cap=10.0,
+            catastrophic_cos=0.9999)
+        assert not rep_g["global_taps"]["pass"] and not rep_g["pass"], (rep_g["global_taps"], rep_g["pass"],
+                                                                          rep_g["paired_noise_floor"])
 
     print("PASS: verify_dump_hidden_parity self-test (BF16/FP8 exact match, Option A calibrated gate, "
-          "LoRA/KV provenance, argmax gate, paired noise floor, real-corpus subset, "
+          "LoRA/KV provenance, base no-LoRA receipts, argmax gate, paired noise floor + global catastrophic gate, "
+          "real-corpus subset with cropped taps, "
           "per-seq GPU-prefill-only anti-dilution, all len>=96 coverage check, strict mode, W4A4 reject)")
     return 0
 
@@ -1452,6 +1551,10 @@ def main() -> int:
                     help="Require every compared manifest to record this adapter_model.safetensors SHA-256")
     ap.add_argument("--expect-kv-mode", choices=["int8", "int4"], default=None,
                     help="Require every compared manifest to record this kv_mode")
+    ap.add_argument("--expect-no-lora", action="store_true",
+                    help="Base-teacher receipt: every compared manifest must record lora_sha256 = null")
+    ap.add_argument("--catastrophic-cos", type=float, default=0.85,
+                    help="Absolute per-layer floor on the all-sequence mean tap cosine (default 0.85)")
     ap.add_argument("--short-len", type=int, default=64, help="Short prompt token length for live run (default 64)")
     ap.add_argument("--long-len", type=int, default=2048, help="Long prompt token length for live run (default 2048)")
     ap.add_argument("--kv-mode", choices=["auto", "int8", "int4"], default="int8")
@@ -1480,6 +1583,8 @@ def main() -> int:
 
     if args.self_test:
         return self_test()
+    if args.expect_no_lora and (args.lora is not None or args.expect_lora_sha256):
+        ap.error("--expect-no-lora contradicts --lora / --expect-lora-sha256")
     if args.extensa is not None or args.model is not None:
         if args.extensa is None or args.model is None:
             ap.error("live mode requires both --extensa and --model")
@@ -1518,6 +1623,8 @@ def main() -> int:
         min_top1_pct=args.min_top1_pct,
         expect_lora_sha256=args.expect_lora_sha256,
         expect_kv_mode=args.expect_kv_mode,
+        expect_no_lora=args.expect_no_lora,
+        catastrophic_cos=args.catastrophic_cos,
     )
     if floor_report is not None:
         report["noise_floor"] = floor_report

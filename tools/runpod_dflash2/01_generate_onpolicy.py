@@ -19,6 +19,16 @@ Per conversation:
     valid; or no tool calls on both sides. On divergence, truncation (finish_reason=length) or the
     context limit, the generated turn is kept as the final turn and the conversation ends.
 
+Agentic conversations (default --agentic-mode branch) are NOT chained: a regenerated tool call rarely
+matches the original byte for byte, so chaining ended almost every trajectory at its first turn. Instead
+up to --agentic-branches assistant turns are sampled per conversation; each branch keeps the authentic
+original prefix (system/user/assistant/tool messages up to that turn) as unscored context and scores only
+its one regenerated continuation. No tool result is ever attached after a regenerated turn.
+
+Teachers: --teacher lora (NVFP4 + Coding LoRA v071) or --teacher base (NVFP4 without LoRA). Rows carry a
+distinct per-teacher sample id ("<prompt id>__<teacher>[__t<turn>]", hashed into the numeric dump id) and
+the shared task_group_id (= prompt id), so the trainer's held-out split stays group-disjoint across teachers.
+
 The final conversation is rendered with the model's reference encoder (encoding_qwen4.py,
 preserve_thinking=True) into dump-hidden JSONL rows: {"id", "input_ids", "scored_mask", ...};
 scored_mask[i] = 1 iff token i+1 is a generated assistant token (prefix turns stay unscored).
@@ -26,10 +36,15 @@ scored_mask[i] = 1 iff token i+1 is a generated assistant token (prefix turns st
 Safety rails: per request, the server's usage.prompt_tokens is compared with the reference render
 (+ generation prompt); the run aborts if more than --max-template-mismatch of requests disagree
 (after 50 requests), since that would mean the training render is not what the model saw.
-Output is resumable (append-only per-GPU JSONL; finished ids are skipped on restart; a torn last
-line is repaired), and generation stops at --target-assistant-tokens or --time-budget-min.
+Output is resumable (append-only per-GPU JSONL; finished prompts are skipped on restart; a torn last
+line is repaired), and generation stops at --target-assistant-tokens or --time-budget-min. The exit code is
+non-zero (4) whenever the total or any kind's scored tokens end below --min-target-frac of its target,
+whatever the cause (prompt exhaustion, deadline, worker errors), unless --allow-partial.
+Servers start in waves of --load-wave-size (each wave must be healthy before the next starts loading):
+every process holds ~18 GiB of private host arenas until its weights are on the GPU.
 
-Run --dry-run to validate inputs and print the plan without starting servers; --self-test runs the
+Run --dry-run to validate inputs and print the plan without starting servers or writing anything (no
+directory creation, no torn-line repair); --self-test runs the
 logic against a fake encoder and an in-process fake OpenAI server.
 """
 from __future__ import annotations
@@ -251,6 +266,9 @@ class GenConfig:
     tap_window: int = 2048  # drafter sliding_window: taps older than this before an anchor are never read
     seed: int = 20261228
     model_name: str = "extensa"
+    teacher: str = "lora"
+    agentic_mode: str = "branch"   # "branch": independent single-turn samples; "chain": splice while consistent
+    agentic_branches: int = 4
 
 
 @dataclass
@@ -286,8 +304,16 @@ def choose_start_turn(rec: dict, enc, effort: str, cfg: GenConfig, u: float) -> 
     return eligible[int(unit(cfg.seed, "start", rec["id"]) * len(eligible))]
 
 
-def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = None) -> tuple[dict | None, dict]:
-    """Regenerate one conversation. Returns (dump row or None, per-record stats)."""
+def sample_ids(rid: int, teacher: str, branch: int | None) -> tuple[str, int]:
+    """Per-teacher sample id string and its stable 62-bit numeric dump id."""
+    sid = f"{rid}__{teacher}" + (f"__t{branch}" if branch is not None else "")
+    return sid, h64("sample", sid) >> 2
+
+
+def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = None, *,
+               start: int | None = None, max_turns: int = 0, branch: int | None = None) -> tuple[dict | None, dict]:
+    """Regenerate one conversation (or, with start/max_turns=1, one branch of it).
+    Returns (dump row or None, per-record stats)."""
     rid = int(rec["id"])
     msgs, tools = rec["messages"], rec.get("tools") or None
     greedy = unit(cfg.seed, "temp", rid) < cfg.greedy_frac
@@ -298,7 +324,8 @@ def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = N
     if not a_idx:
         st["no_assistant"] += 1
         return None, dict(st)
-    start = choose_start_turn(rec, enc, effort, cfg, unit(cfg.seed, "long", rid))
+    if start is None:
+        start = choose_start_turn(rec, enc, effort, cfg, unit(cfg.seed, "long", rid))
     prefix_end = a_idx[start]
     out = copy.deepcopy(msgs[:prefix_end])
     stop = "end"
@@ -319,7 +346,7 @@ def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = N
             break
         body = {"model": cfg.model_name, "messages": to_wire(out), "max_tokens": max_tokens,
                 "temperature": temp, "reasoning_effort": effort,
-                "seed": h64(cfg.seed, "turn", rid, gen_turns) % (1 << 31)}
+                "seed": h64(cfg.seed, "turn", rid, gen_turns, branch if branch is not None else -1) % (1 << 31)}
         if not greedy:
             body["top_p"] = cfg.top_p
         if tools:
@@ -371,6 +398,9 @@ def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = N
         if choice.get("finish_reason") == "length":
             stop = "length"
             break
+        if max_turns and gen_turns >= max_turns:
+            stop = "branch"  # single scored continuation; nothing (no tool result) is attached after it
+            break
         if not compatible:
             stop = "diverged"
             break
@@ -400,12 +430,47 @@ def regenerate(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = N
     # Long prefixes: dump taps only for the drafter's sliding window before the first scored position.
     first_scored = mask.index(1)
     tap_span_start = max(0, first_scored - cfg.tap_window - 64)
-    row = {"id": rid, "kind": rec.get("kind"), "source": rec.get("source"), "harness": rec.get("harness"),
+    sample_id, num_id = sample_ids(rid, cfg.teacher, branch)
+    row = {"id": num_id, "sample_id": sample_id, "task_group_id": rid, "teacher": cfg.teacher, "branch": branch,
+           "kind": rec.get("kind"), "source": rec.get("source"), "harness": rec.get("harness"),
            "temperature": temp, "effort": effort, "start_turn": start, "prefix_tokens": n_prefix,
            "gen_turns": gen_turns, "stop": stop, "n_tokens": len(ids), "n_scored": n_scored,
            "server_completion_tokens": completion_tokens, "tap_span_start": tap_span_start,
            "input_ids": ids, "scored_mask": mask}
     return row, dict(st)
+
+
+def choose_branches(rec: dict, enc, effort: str, cfg: GenConfig) -> list[int]:
+    """Assistant-turn indices to sample as independent branches (prefix must leave room for a full turn)."""
+    msgs = rec["messages"]
+    a_idx = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+    budget = cfg.ctx - cfg.max_turn_tokens - 64
+    eligible = []
+    for k in range(len(a_idx)):
+        if len(enc.render(msgs[:a_idx[k]], rec.get("tools"), effort, True)) > budget:
+            break
+        eligible.append(k)
+    eligible.sort(key=lambda k: unit(cfg.seed, "branch", int(rec["id"]), k))
+    return sorted(eligible[: max(1, cfg.agentic_branches)])
+
+
+def generate_record(rec: dict, client, enc, cfg: GenConfig, shared: Shared | None = None) -> tuple[list[dict], dict]:
+    """All dump rows for one prompt: one chained row, or (agentic, branch mode) one row per sampled turn."""
+    if rec.get("kind") == "agentic" and cfg.agentic_mode == "branch":
+        rid = int(rec["id"])
+        effort = pick(cfg.effort_mix, unit(cfg.seed, "effort", rid))
+        if not any(m["role"] == "assistant" for m in rec["messages"]):
+            return [], {"no_assistant": 1}
+        rows: list[dict] = []
+        st: Counter = Counter()
+        for k in choose_branches(rec, enc, effort, cfg):
+            row, s1 = regenerate(rec, client, enc, cfg, shared, start=k, max_turns=1, branch=k)
+            st.update(s1)
+            if row is not None:
+                rows.append(row)
+        return rows, dict(st)
+    row, st = regenerate(rec, client, enc, cfg, shared)
+    return ([row] if row is not None else []), st
 
 
 # ----------------------------------------------------------------------------- scheduling + IO
@@ -423,17 +488,28 @@ def repair_jsonl(path: Path) -> int:
     return keep.count(b"\n")
 
 
-def load_done(out_dir: Path) -> tuple[set[int], Counter]:
+def load_done(out_dir: Path, repair: bool = True, teacher: str | None = None) -> tuple[set[int], Counter]:
+    """Finished prompt ids (task groups) and per-kind scored tokens. repair=False never writes (dry-run):
+    a torn last line is then just skipped."""
     done: set[int] = set()
+    seen_ids: set[int] = set()
     tok: Counter = Counter()
+    if not out_dir.is_dir():
+        return done, tok
     for p in sorted(out_dir.glob("onpolicy_*.jsonl")):
-        repair_jsonl(p)
+        if repair:
+            repair_jsonl(p)
         with p.open(encoding="utf-8") as fh:
             for line in fh:
+                if not line.endswith("\n"):
+                    continue  # torn tail (dry-run only; repair mode truncated it)
                 r = json.loads(line)
-                if r["id"] in done:
+                if teacher is not None and r.get("teacher", "lora") != teacher:
+                    raise ValueError(f"{p}: row teacher={r.get('teacher')!r} in a --teacher {teacher} output dir")
+                if r["id"] in seen_ids:
                     raise ValueError(f"{p}: duplicate id {r['id']} across output files")
-                done.add(r["id"])
+                seen_ids.add(r["id"])
+                done.add(int(r.get("task_group_id", r["id"])))
                 tok[r["kind"]] += r["n_scored"]
                 tok["_total"] += r["n_tokens"]
     attempted = out_dir / "attempted_ids.txt"
@@ -514,7 +590,7 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
                 if rec is None:
                     return
                 try:
-                    row, st = regenerate(rec, client, enc, cfg, shared)
+                    rows, st = generate_record(rec, client, enc, cfg, shared)
                 except (ServerError, ConnectionError) as e:
                     with lock:
                         errors.append(f"worker {wi}: {e}")
@@ -523,14 +599,14 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
                     return
                 with lock:
                     stats.update(st)
-                    if row is not None:
+                    for row in rows:
                         fh.write(json.dumps(row, separators=(",", ":")) + "\n")
-                        fh.flush()
                         stats["tok_scored"] += row["n_scored"]
                         stats["tok_total"] += row["n_tokens"]
                         stats[f"tok_{row['kind']}"] += row["n_scored"]
                         sched.add(row["kind"], row["n_scored"])
-                    else:
+                    fh.flush()
+                    if not rows:
                         attempted.write(f"{rec['id']}\n")
                         attempted.flush()
                 n_req, n_mis = shared.requests, shared.template_mismatch
@@ -573,6 +649,19 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
     return stats
 
 
+def target_shortfalls(tot: Counter, mix: dict[str, float], target: int, min_frac: float) -> list[str]:
+    """Human-readable misses of the total and per-kind scored-token minimums (empty = all met)."""
+    out = []
+    got = sum(tot.get(k, 0) for k in KINDS)
+    if got < min_frac * target:
+        out.append(f"total {got} < {min_frac:.0%} of {target}")
+    for k in KINDS:
+        want = target * mix.get(k, 0.0)
+        if want > 0 and tot.get(k, 0) < min_frac * want:
+            out.append(f"{k} {tot.get(k, 0)} < {min_frac:.0%} of {int(want)}")
+    return out
+
+
 # ----------------------------------------------------------------------------- servers
 def gpu_ids(spec: str) -> list[str]:
     if spec and spec != "auto":
@@ -581,37 +670,56 @@ def gpu_ids(spec: str) -> list[str]:
     return [str(i) for i, line in enumerate(out.splitlines()) if line.startswith("GPU ")]
 
 
-def start_servers(args, gpus: list[str]) -> list[ChatClient]:
+def server_cmd(args, g: str, port: int) -> list[str]:
+    cmd = [str(args.extensa), "serve", str(args.model)]
+    if args.teacher == "lora":
+        cmd += ["--lora", str(args.lora)]
+    return cmd + ["--dflash", str(args.dflash), "--spec-window", str(args.spec_window), "--ctx", str(args.ctx),
+                  "--kv-mode", args.kv_mode, "--host", "127.0.0.1", "--port", str(port), "--model-name", "extensa",
+                  "--prefix-cache-dir", str(args.work_dir / "prefix_cache" / f"gpu{g}")]
+
+
+def start_servers(args, gpus: list[str], popen: Callable = subprocess.Popen, poll_s: float = 3.0) -> list[ChatClient]:
+    """Start one server per GPU in waves of --load-wave-size: a wave must be healthy (weights on the GPU,
+    private host arenas released) before the next wave starts loading, bounding peak host RAM."""
     log_dir = args.out_dir / "server_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    clients = []
-    for i, g in enumerate(gpus):
-        port = args.base_port + i
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=g, XDG_CACHE_HOME=str(args.work_dir / "cache" / f"gpu{g}"))
-        cmd = [str(args.extensa), "serve", str(args.model), "--lora", str(args.lora), "--dflash", str(args.dflash),
-               "--spec-window", str(args.spec_window), "--ctx", str(args.ctx), "--kv-mode", args.kv_mode,
-               "--host", "127.0.0.1", "--port", str(port), "--model-name", "extensa",
-               "--prefix-cache-dir", str(args.work_dir / "prefix_cache" / f"gpu{g}")]
-        log = (log_dir / f"serve_gpu{g}.log").open("ab")
-        print(f"[gen] GPU {g}: {' '.join(cmd)}", flush=True)
-        proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        clients.append(ChatClient("127.0.0.1", port, args.request_timeout_s, proc))
+    clients: list[ChatClient] = []
+    wave = max(1, int(args.load_wave_size))
     deadline = time.time() + args.server_start_timeout_s
-    pending = list(clients)
-    while pending:
-        for c in list(pending):
-            if not c.alive():
-                raise RuntimeError(f"server :{c.port} exited during load (see {log_dir})")
-            if c.health():
-                pending.remove(c)
-                print(f"[gen] server :{c.port} ready", flush=True)
-        if pending and time.time() > deadline:
-            raise RuntimeError(f"servers not ready after {args.server_start_timeout_s}s: {[c.port for c in pending]}")
-        time.sleep(3.0)
+    for w0 in range(0, len(gpus), wave):
+        batch = []
+        for i in range(w0, min(len(gpus), w0 + wave)):
+            g, port = gpus[i], args.base_port + i
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=g, XDG_CACHE_HOME=str(args.work_dir / "cache" / f"gpu{g}"))
+            cmd = server_cmd(args, g, port)
+            log = (log_dir / f"serve_gpu{g}.log").open("ab")
+            print(f"[gen] wave {w0 // wave} GPU {g}: {' '.join(cmd)}", flush=True)
+            proc = popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            c = ChatClient("127.0.0.1", port, args.request_timeout_s, proc)
+            clients.append(c)
+            batch.append(c)
+        pending = list(batch)
+        while pending:
+            for c in list(pending):
+                if not c.alive():
+                    stop_servers(clients)
+                    raise RuntimeError(f"server :{c.port} exited during load (see {log_dir})")
+                if c.health():
+                    pending.remove(c)
+                    print(f"[gen] server :{c.port} ready", flush=True)
+            if pending and time.time() > deadline:
+                stop_servers(clients)
+                raise RuntimeError(f"servers not ready after {args.server_start_timeout_s}s: {[c.port for c in pending]}")
+            if pending:
+                time.sleep(poll_s)
     for g in gpus:
         text = (log_dir / f"serve_gpu{g}.log").read_text(errors="replace")
-        if "lora=" not in text or "merged=" not in text:
+        merged = "lora=" in text and "merged=" in text
+        if args.teacher == "lora" and not merged:
             raise RuntimeError(f"GPU {g}: serve log shows no merged LoRA; refusing to generate off-target data")
+        if args.teacher == "base" and merged:
+            raise RuntimeError(f"GPU {g}: base-teacher server merged a LoRA; refusing to generate off-target data")
         if "dflash" in text.lower() and ("failed" in text.lower() and "dflash" in text.lower()):
             print(f"[gen] WARNING GPU {g}: drafter may have failed to load (check {log_dir}); generation is "
                   "still lossless but slower", flush=True)
@@ -759,8 +867,103 @@ def self_test() -> int:
         assert done == {1} and tok["coding"] == 3 and p.read_bytes().endswith(b"9}\n")
     assert tool_calls_match([call], [{"function": {"name": "read", "arguments": '{"path":"a.py"}'}}])
     assert not tool_calls_match([call], [])
+
+    # Agentic branch mode: independent single-turn samples off authentic prefixes, even when the generated
+    # tool call diverges; only the regenerated continuation is scored and nothing is attached after it.
+    srv = FakeServer(enc, make_script("diverge"))
+    cl = ChatClient("127.0.0.1", srv.port, 30)
+    cfg_b = GenConfig(ctx=4096, max_seq_len=4096, max_turn_tokens=64, min_turn_tokens=8, agentic_branches=8)
+    rows, st_b = generate_record(agentic, cl, enc, cfg_b)
+    assert len(rows) == 3 and all(r["stop"] == "branch" and r["gen_turns"] == 1 for r in rows), (st_b, rows)
+    assert len({r["id"] for r in rows}) == 3 and all(r["task_group_id"] == 7 for r in rows)
+    assert {r["sample_id"] for r in rows} == {"7__lora__t0", "7__lora__t1", "7__lora__t2"}
+    a_pos = [i for i, m in enumerate(agentic["messages"]) if m["role"] == "assistant"]
+    for r in rows:
+        assert sum(r["scored_mask"][: max(0, r["prefix_tokens"] - 1)]) == 0, "authentic prefix must be unscored"
+        last_req = [q for q in srv.requests if len(q["messages"]) == a_pos[r["branch"]]]
+        assert last_req, "branch request must carry exactly the original prefix"
+        orig = agentic["messages"][: a_pos[r["branch"]]]
+        gen_msg = make_script("diverge")(last_req[-1])[0]
+        full = orig + [{"role": "assistant", "content": gen_msg.get("content") or "",
+                        **({"reasoning_content": gen_msg["reasoning_content"]} if gen_msg.get("reasoning_content") else {}),
+                        **({"tool_calls": [{"id": c["id"], "type": "function", "function": {
+                            "name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])}}
+                            for c in gen_msg["tool_calls"]]} if gen_msg.get("tool_calls") else {})}]
+        assert r["input_ids"] == enc.render_labels(full, agentic.get("tools"), r["effort"])[0], \
+            "branch row = original prefix + one regenerated turn, no tool result after it"
+    srv.close()
+    rows_c, _ = generate_record(agentic, ChatClient("127.0.0.1", FakeServer(enc, make_script("diverge")).port, 30),
+                                enc, GenConfig(**{**cfg_b.__dict__, "agentic_mode": "chain"}))
+    assert len(rows_c) == 1 and rows_c[0]["stop"] == "diverged"
+    # Teacher-distinct sample ids sharing one task group.
+    assert sample_ids(7, "lora", None)[1] != sample_ids(7, "base", None)[1]
+    assert sample_ids(7, "base", 2)[0] == "7__base__t2"
+    # Exit-code gate: total and per-kind minimums.
+    mix = parse_mix(DEFAULT_MIX, KINDS)
+    assert target_shortfalls(Counter({"coding": 60, "agentic": 25, "general": 15}), mix, 100, 0.9) == []
+    sf = target_shortfalls(Counter({"coding": 80, "agentic": 5, "general": 15}), mix, 100, 0.9)
+    assert len(sf) == 1 and sf[0].startswith("agentic"), sf
+    assert target_shortfalls(Counter({"coding": 10}), mix, 100, 0.9)[0].startswith("total")
+    # load_done(repair=False) never writes (dry-run); teacher mismatch is refused.
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "onpolicy_w0.jsonl"
+        torn = b'{"id":1,"task_group_id":5,"teacher":"lora","kind":"coding","n_scored":3,"n_tokens":9}\n{"id":2,"kin'
+        p.write_bytes(torn)
+        done, tok = load_done(Path(td), repair=False, teacher="lora")
+        assert done == {5} and tok["coding"] == 3 and p.read_bytes() == torn, "dry-run must not repair files"
+        try:
+            load_done(Path(td), repair=False, teacher="base")
+            raise AssertionError("teacher mismatch must be refused")
+        except ValueError:
+            pass
+        assert load_done(Path(td) / "missing", repair=False) == (set(), Counter())
+    # Staggered server start: wave k+1 only launches after every wave-k server is healthy.
+    with tempfile.TemporaryDirectory() as td:
+        launched: list[int] = []
+        healthy: set[int] = set()
+        snap: dict[int, set[int]] = {}
+
+        class P:
+            def __init__(self, port):
+                self.pid, self.port, self.returncode = 0, port, None
+
+            def poll(self):
+                return None
+
+        def fake_popen(cmd, env, stdout, stderr, start_new_session):
+            port = int(cmd[cmd.index("--port") + 1])
+            snap[port] = set(healthy)
+            launched.append(port)
+            stdout.write(b"[extensa] lora=/x r=32 merged=160/160\n")
+            stdout.flush()
+            return P(port)
+
+        checks: Counter = Counter()
+        orig_health = ChatClient.health
+
+        def fake_health(self):
+            checks[self.port] += 1
+            if checks[self.port] >= 2:
+                healthy.add(self.port)
+                return True
+            return False
+
+        ChatClient.health = fake_health
+        try:
+            ns = argparse.Namespace(out_dir=Path(td), work_dir=Path(td), base_port=18080, load_wave_size=2,
+                                    server_start_timeout_s=60, request_timeout_s=5, extensa=Path("x"), model=Path("m"),
+                                    teacher="lora", lora=Path("l"), dflash=Path("d"), spec_window=8, ctx=4096,
+                                    kv_mode="int4")
+            cls = start_servers(ns, ["0", "1", "2", "3", "4"], popen=fake_popen, poll_s=0.0)
+        finally:
+            ChatClient.health = orig_health
+        assert launched == [18080, 18081, 18082, 18083, 18084] and len(cls) == 5
+        assert snap[18080] == snap[18081] == set() and snap[18082] == {18080, 18081}
+        assert snap[18084] == {18080, 18081, 18082, 18083}, snap
+        assert "--lora" not in server_cmd(argparse.Namespace(**{**vars(ns), "teacher": "base"}), "0", 1)
     print("PASS: 01_generate_onpolicy self-test (splice/diverge/length stops, tool-id binding, late-start unscored "
-          "prefix, determinism, template-mismatch guard, ctx guard, scheduler rebalance, resume repair)")
+          "prefix, determinism, template-mismatch guard, ctx guard, scheduler rebalance, resume repair, agentic "
+          "branch sampling, teacher sample ids, per-kind exit gate, non-mutating dry-run load, staggered load waves)")
     return 0
 
 
@@ -772,7 +975,16 @@ def main() -> int:
     ap.add_argument("--work-dir", type=Path, default=None, help="Scratch for server caches (default: --out-dir)")
     ap.add_argument("--extensa", type=Path, default=Path("build/extensa"))
     ap.add_argument("--model", type=Path, help="Qwen4-35B-A3B-NVFP4 directory (also the reference encoder)")
-    ap.add_argument("--lora", type=Path, help="Coding LoRA v071 directory")
+    ap.add_argument("--lora", type=Path, help="Coding LoRA v071 directory (required for --teacher lora)")
+    ap.add_argument("--teacher", choices=["lora", "base"], default="lora",
+                    help="lora = NVFP4 + LoRA v071; base = NVFP4 without any LoRA (mixed-teacher runs use one out dir each)")
+    ap.add_argument("--agentic-mode", choices=["branch", "chain"], default="branch")
+    ap.add_argument("--agentic-branches", type=int, default=4, help="Independent turns sampled per agentic prompt")
+    ap.add_argument("--load-wave-size", type=int, default=2,
+                    help="Servers loading at once (each holds ~18 GiB private host RAM until its weights are on the GPU)")
+    ap.add_argument("--min-target-frac", type=float, default=0.9,
+                    help="Exit 4 if total or any kind's scored tokens end below this fraction of its target")
+    ap.add_argument("--allow-partial", action="store_true", help="Exit 0 even below --min-target-frac")
     ap.add_argument("--dflash", type=Path, help="IncoAI DFlash2 directory (speed only; output stays lossless)")
     ap.add_argument("--gpus", default="auto", help="CSV of GPU ids or 'auto' (nvidia-smi -L)")
     ap.add_argument("--server-urls", default="", help="CSV host:port of already-running servers (skips spawning)")
@@ -804,7 +1016,11 @@ def main() -> int:
         return self_test()
     need = [n for n, v in (("--prompts", args.prompts), ("--out-dir", args.out_dir), ("--model", args.model)) if not v]
     if not args.server_urls:
-        need += [n for n, v in (("--lora", args.lora), ("--dflash", args.dflash)) if not v]
+        need += [n for n, v in (("--dflash", args.dflash),) if not v]
+        if args.teacher == "lora" and not args.lora:
+            need.append("--lora")
+    if args.teacher == "base" and args.lora:
+        ap.error("--teacher base must not be given --lora")
     if need:
         ap.error("missing: " + ", ".join(need))
     args.work_dir = args.work_dir or args.out_dir
@@ -812,20 +1028,23 @@ def main() -> int:
     cfg = GenConfig(ctx=args.ctx, max_seq_len=args.max_seq_len, max_turn_tokens=args.max_turn_tokens,
                     greedy_frac=args.greedy_frac, sample_temp=args.sample_temp, top_p=args.top_p,
                     effort_mix=parse_mix(args.effort_mix, ("off", "low", "medium", "high", "xhigh")),
-                    long_context_frac=args.long_context_frac, seed=args.seed)
+                    long_context_frac=args.long_context_frac, seed=args.seed, teacher=args.teacher,
+                    agentic_mode=args.agentic_mode, agentic_branches=args.agentic_branches)
     if args.max_seq_len > args.ctx:
         ap.error("--max-seq-len must be <= --ctx")
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    done, done_tok = load_done(args.out_dir)
+    if not args.dry_run:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+    done, done_tok = load_done(args.out_dir, repair=not args.dry_run, teacher=args.teacher)
     pools = load_prompts(args.prompts, done)
     plan = {"prompts_left": {k: len(v) for k, v in pools.items()}, "already_done_ids": len(done),
             "assistant_tokens_done": {k: done_tok.get(k, 0) for k in KINDS},
             "target_assistant_tokens": args.target_assistant_tokens, "mix": mix,
-            "greedy_frac": args.greedy_frac, "effort_mix": cfg.effort_mix, "ctx": args.ctx, "kv_mode": args.kv_mode}
+            "greedy_frac": args.greedy_frac, "effort_mix": cfg.effort_mix, "ctx": args.ctx, "kv_mode": args.kv_mode,
+            "teacher": args.teacher, "agentic_mode": args.agentic_mode, "load_wave_size": args.load_wave_size}
     print(f"[gen] plan {json.dumps(plan)}", flush=True)
     if args.dry_run:
-        for p, what in ((args.extensa, "extensa binary"), (args.model, "model dir"), (args.lora, "LoRA dir"),
-                        (args.dflash, "DFlash2 dir")):
+        for p, what in ((args.extensa, "extensa binary"), (args.model, "model dir"),
+                        (args.lora if args.teacher == "lora" else None, "LoRA dir"), (args.dflash, "DFlash2 dir")):
             if p is not None and not p.exists():
                 print(f"[gen] DRY-RUN FAIL: {what} not found: {p}", file=sys.stderr)
                 return 2
@@ -858,9 +1077,14 @@ def main() -> int:
     got = sum(tot.get(k, 0) for k in KINDS)
     if got == 0:
         return 1
-    if stats.get("errors") and got < 0.9 * args.target_assistant_tokens and deadline is None:
-        print(f"[gen] {stats['errors']} worker error(s) and only {got} / {args.target_assistant_tokens} tokens; "
-              "re-run to resume (finished conversations are skipped)", file=sys.stderr)
+    short = target_shortfalls(tot, mix, args.target_assistant_tokens, args.min_target_frac)
+    if short:
+        why = "worker errors" if stats.get("errors") else ("deadline" if deadline is not None else "prompt exhaustion")
+        print(f"[gen] BELOW TARGET ({why}): {'; '.join(short)}", file=sys.stderr)
+        if args.allow_partial:
+            print("[gen] --allow-partial: exiting 0 anyway", file=sys.stderr)
+            return 0
+        print("[gen] re-run to resume (finished prompts are skipped) or pass --allow-partial", file=sys.stderr)
         return 4
     return 0
 

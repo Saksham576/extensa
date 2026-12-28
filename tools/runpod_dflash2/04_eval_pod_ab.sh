@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Stage 04: paired interleaved A/B/B/A on GPU 0: IncoAI DFlash2 (A) vs the held-out winner (B), both
-# with NVFP4 target + LoRA v071 + int4 KV. Grid: verify-window mode 0 (cost model, the default) and
-# mode 2 (causal trim) x T=0.0 and T=0.7 x a fixed prompt set. The runtime has no fixed-B=8 switch;
-# fixed B=8 tok/round comes from the trainer's held-out simulation (val_summary.json, tok_per_round_b8).
-# Mode 2 only engages when every routed expert is VRAM-resident (true on 5090 32 GB / B200).
-# Writes $EVAL_DIR/eval_summary.json with per-cell and overall tok/round + decode tok/s deltas.
+# Stage 04: paired interleaved A/B/B/A on GPU 0, IncoAI DFlash2 (A) vs the held-out winner (B).
+# Grid: target {lora = NVFP4 + LoRA v071, base = NVFP4 without LoRA}
+#     x verify mode {m0 = adaptive cost model (EXTENSA_ALL_VRAM_ADAPTIVE_V=0),
+#                    m2 = adaptive causal trim (=2),
+#                    b8 = fixed B=8 (=2 with EXTENSA_ALL_VRAM_TRIM_TAU=1e-30: nothing is ever trimmed)}
+#     x T in {0.0, 0.7} x the fixed 6-prompt chat suite, --spec-window 8, int4 KV.
+# Mode 2 / fixed B=8 engage only when every routed expert is VRAM-resident (5090 32 GB / B200).
+# Gate (non-zero exit): any run without speculation (no DFlash2 rounds), unequal A/B sample counts,
+# B not faster than IncoAI on the LoRA target, or B more than BASE_TOL_PCT (2%) slower on base NVFP4.
+# Cells are reused only when their digest (binary, both drafters, adapter, cell config) matches.
 STAGE=04-eval
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 PAIRS="${PAIRS:-1}"              # ABBA quads per cell
 MAX_TOKENS="${MAX_TOKENS:-512}"
+BASE_TOL_PCT="${BASE_TOL_PCT:-2}"
 CANDIDATE="${CANDIDATE:-}"       # override the drafter under test (default: val_summary winner)
 while [[ $# -gt 0 ]]; do
     parse_common_flag "$1" && { shift; continue; }
@@ -25,93 +30,146 @@ if [[ -z "$CANDIDATE" ]]; then
     if [[ "$DRY_RUN" == "1" && ! -f "$TRAIN_DIR/val_summary.json" ]]; then
         CANDIDATE="$TRAIN_DIR/ckpt-ema"
     else
-        CANDIDATE=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["winner_checkpoint"] or "")' \
-            "$TRAIN_DIR/val_summary.json") || die "cannot read $TRAIN_DIR/val_summary.json"
+        read -r CANDIDATE IS_INIT < <("$PY" -c 'import json,sys; s=json.load(open(sys.argv[1]));
+print(s["winner_checkpoint"] or "-", int(bool(s.get("winner_is_init"))))' "$TRAIN_DIR/val_summary.json") \
+            || die "cannot read $TRAIN_DIR/val_summary.json"
+        [[ "$IS_INIT" == "0" ]] || die "held-out winner is the IncoAI init itself: nothing to ship (exit before A/B)"
     fi
 fi
-[[ -n "$CANDIDATE" ]] || die "val_summary.json has no winner checkpoint"
+[[ -n "$CANDIDATE" && "$CANDIDATE" != "-" ]] || die "val_summary.json has no winner checkpoint"
 [[ -f "$CANDIDATE/model.safetensors" || "$DRY_RUN" == "1" ]] || die "candidate $CANDIDATE has no model.safetensors"
 log "A = IncoAI ($INCOAI_DIR)  B = $CANDIDATE"
-mkdir -p "$EVAL_DIR/prompts"
+mkd "$EVAL_DIR/prompts"
 export CUDA_VISIBLE_DEVICES=0
 
-# Prompt set: the repo's fixed 6-prompt chat suite (coding, tech QA, reasoning, creative).
-"$PY" - "$REPO_ROOT/tools/suites/chat_6prompt.json" "$EVAL_DIR/prompts" <<'EOF'
+if [[ "$DRY_RUN" == "1" ]]; then
+    cand_sha="dry-run"
+    mapfile -t PIDS < <("$PY" -c 'import json,sys; [print(p["id"]) for p in json.load(open(sys.argv[1]))["prompts"]]' \
+        "$REPO_ROOT/tools/suites/chat_6prompt.json")
+else
+    cand_sha=$(sha256_of "$CANDIDATE/model.safetensors")
+    "$PY" - "$REPO_ROOT/tools/suites/chat_6prompt.json" "$EVAL_DIR/prompts" <<'EOF'
 import json, sys
 from pathlib import Path
 suite, out = json.load(open(sys.argv[1])), Path(sys.argv[2])
 for p in suite["prompts"]:
     (out / f"{p['id']}.txt").write_text(p["prompt"], encoding="utf-8")
 EOF
+    mapfile -t PIDS < <(cd "$EVAL_DIR/prompts" && ls -- *.txt | sed 's/\.txt$//')
+fi
+BIN_DIGEST=$(extensa_digest)
 
 fails=0
-for mode in 0 2; do
-    for temp in 0.0 0.7; do
-        for pf in "$EVAL_DIR"/prompts/*.txt; do
-            pid=$(basename "$pf" .txt)
-            out="$EVAL_DIR/ab_m${mode}_t${temp}_${pid}.json"
-            [[ -s "$out" ]] && { log "have $out"; continue; }
-            if ! run "$PY" "$REPO_ROOT/tools/bench_ab.py" --bin-a "$EXTENSA" --bin-b "$EXTENSA" \
-                --model "$MODEL_DIR" --dflash-a "$INCOAI_DIR" --dflash-b "$CANDIDATE" \
-                --extra-args "--lora $LORA_DIR" --kv-mode "$KV_MODE" --ctx "$CTX" \
-                --temp "$temp" --max-tokens "$MAX_TOKENS" --effort low --seed 42 \
-                --env-a "EXTENSA_ALL_VRAM_ADAPTIVE_V=$mode" --env-b "EXTENSA_ALL_VRAM_ADAPTIVE_V=$mode" \
-                --prompt-file "$pf" --pairs "$PAIRS" --warmup --no-profile --allow-busy-gpu \
-                --cuda-lib-dir "${CUDA_HOME:-/usr/local/cuda}/lib64" \
-                --json-out "$out" > "$LOG_DIR/04_ab_m${mode}_t${temp}_${pid}.log" 2>&1; then
-                # bench_ab exits 1 on a missed kill line too; only a missing JSON is a real failure.
-                [[ -s "$out" || "$DRY_RUN" == "1" ]] || { log "A/B run failed: $pid mode=$mode T=$temp"; fails=$((fails + 1)); }
-            fi
+for target in lora base; do
+    targs="--spec-window 8"
+    [[ "$target" == "lora" ]] && targs+=" --lora $LORA_DIR"
+    for mode in m0 m2 b8; do
+        case "$mode" in
+            m0) envs=(EXTENSA_ALL_VRAM_ADAPTIVE_V=0) ;;
+            m2) envs=(EXTENSA_ALL_VRAM_ADAPTIVE_V=2) ;;
+            b8) envs=(EXTENSA_ALL_VRAM_ADAPTIVE_V=2 EXTENSA_ALL_VRAM_TRIM_TAU=1e-30) ;;
+        esac
+        env_args=()
+        for e in "${envs[@]}"; do env_args+=(--env-a "$e" --env-b "$e"); done
+        for temp in 0.0 0.7; do
+            for pid in "${PIDS[@]}"; do
+                cell="${target}_${mode}_t${temp}_${pid}"
+                out="$EVAL_DIR/ab_${cell}.json"
+                digest=$(sha256_str "bin=$BIN_DIGEST a=$INCOAI_SHA256 b=$cand_sha lora=$LORA_SHA256 cell=$cell \
+pairs=$PAIRS max_tokens=$MAX_TOKENS ctx=$CTX kv=$KV_MODE envs=${envs[*]}")
+                if [[ -s "$out" && -f "$out.digest" && "$(cat "$out.digest")" == "$digest" ]]; then
+                    log "have $cell"; continue
+                fi
+                [[ "$DRY_RUN" == "1" ]] || rm -f "$out" "$out.digest"
+                if ! run "$PY" "$REPO_ROOT/tools/bench_ab.py" --bin-a "$EXTENSA" --bin-b "$EXTENSA" \
+                    --model "$MODEL_DIR" --dflash-a "$INCOAI_DIR" --dflash-b "$CANDIDATE" \
+                    --extra-args "$targs" --kv-mode "$KV_MODE" --ctx "$CTX" \
+                    --temp "$temp" --max-tokens "$MAX_TOKENS" --effort low --seed 42 "${env_args[@]}" \
+                    --prompt-file "$EVAL_DIR/prompts/$pid.txt" --pairs "$PAIRS" --warmup --no-profile --allow-busy-gpu \
+                    --cuda-lib-dir "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+                    --json-out "$out" >> "$(logf "04_ab_$cell.log")" 2>&1; then
+                    # bench_ab exits 1 on a missed kill line too; only a missing JSON is a real failure.
+                    [[ -s "$out" || "$DRY_RUN" == "1" ]] || { log "A/B run failed: $cell"; fails=$((fails + 1)); continue; }
+                fi
+                [[ "$DRY_RUN" == "1" ]] || printf '%s' "$digest" > "$out.digest"
+            done
         done
     done
 done
 [[ "$fails" == "0" ]] || die "$fails A/B cells failed (see $LOG_DIR/04_ab_*.log)"
 [[ "$DRY_RUN" == "1" ]] && { log "dry-run: skipping aggregation"; exit 0; }
 
-"$PY" - "$EVAL_DIR" "$CANDIDATE" "$TRAIN_DIR/val_summary.json" <<'EOF'
+"$PY" - "$EVAL_DIR" "$CANDIDATE" "$TRAIN_DIR/val_summary.json" "$BASE_TOL_PCT" <<'EOF' || die "eval gate failed: see $EVAL_DIR/eval_summary.json"
 import glob, json, os, statistics as st, sys
-eval_dir, cand, vs_path = sys.argv[1:4]
-cells, rows = {}, []
-for f in sorted(glob.glob(os.path.join(eval_dir, "ab_m*_t*_*.json"))):
+eval_dir, cand, vs_path, base_tol = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+problems, cells = [], []
+for f in sorted(glob.glob(os.path.join(eval_dir, "ab_*_*_t*_*.json"))):
+    if not os.path.isfile(f + ".digest"):
+        problems.append(f"{os.path.basename(f)}: no digest (stale cell)")
+        continue
     d = json.load(open(f))
-    key = os.path.basename(f)[3:-5]                 # m0_t0.0_coding_1
-    mode, temp = key.split("_")[0], key.split("_")[1]
+    key = os.path.basename(f)[3:-5]                 # lora_m0_t0.0_coding_1
+    target, mode, temp = key.split("_")[:3]
     by = {"A": [], "B": []}
     for r in d["runs"]:
-        if r["label"] in by and r["exit_code"] == 0:
+        if r["label"] in by:
+            if r["exit_code"] != 0:
+                problems.append(f"{key}: {r['label']} run exited {r['exit_code']}")
+                continue
+            if not r.get("spec_rounds") or r.get("al_tok_per_round") is None:
+                problems.append(f"{key}: {r['label']} run shows no DFlash2 speculation (drafter inactive)")
+                continue
             by[r["label"]].append(r)
-    def med(side, k):
-        v = [r[k] for r in by[side] if r.get(k) is not None]
-        return st.median(v) if v else None
-    row = {"cell": key, "mode": mode, "temp": temp}
-    for k in ("al_tok_per_round", "decode_tok_s", "spec_accept_pct"):
-        a, b = med("A", k), med("B", k)
-        row[k] = {"A": a, "B": b, "delta": (b - a) if a is not None and b is not None else None}
-    rows.append(row)
-    cells.setdefault(f"{mode}_{temp}", []).append(row)
-def agg(rs, k):
-    a = [r[k]["A"] for r in rs if r[k]["A"] is not None]
-    b = [r[k]["B"] for r in rs if r[k]["B"] is not None]
-    return {"A": st.mean(a) if a else None, "B": st.mean(b) if b else None,
-            "gain_pct": (100.0 * (st.mean(b) / st.mean(a) - 1.0)) if a and b else None}
-groups = {g: {k: agg(rs, k) for k in ("al_tok_per_round", "decode_tok_s")} for g, rs in sorted(cells.items())}
-overall = {k: agg(rows, k) for k in ("al_tok_per_round", "decode_tok_s")}
-wins = sum(1 for g in groups.values() if (g["decode_tok_s"]["gain_pct"] or 0) > 0)
+    if not by["A"] or len(by["A"]) != len(by["B"]):
+        problems.append(f"{key}: unequal paired samples A={len(by['A'])} B={len(by['B'])}")
+        continue
+    cell = {"cell": key, "target": target, "mode": mode, "temp": temp, "n": len(by["A"])}
+    for k in ("decode_tok_s", "al_tok_per_round", "spec_accept_pct"):
+        a = [r[k] for r in by["A"] if r.get(k) is not None]
+        b = [r[k] for r in by["B"] if r.get(k) is not None]
+        cell[k] = {"A": st.mean(a) if a else None, "B": st.mean(b) if b else None}
+    cells.append(cell)
+
+def gain(rs, k):
+    rs = [c for c in rs if c[k]["A"] is not None and c[k]["B"] is not None]
+    if not rs:
+        return None
+    return 100.0 * (sum(c[k]["B"] for c in rs) / sum(c[k]["A"] for c in rs) - 1.0)  # paired ratio of sums
+
+groups = {}
+for c in cells:
+    groups.setdefault(f"{c['target']}_{c['mode']}_t{c['temp']}", []).append(c)
+summary_groups = {g: {"cells": len(v), "decode_tok_s_gain_pct": gain(v, "decode_tok_s"),
+                      "tok_per_round_gain_pct": gain(v, "al_tok_per_round")} for g, v in sorted(groups.items())}
+per_target = {t: {"decode_tok_s_gain_pct": gain([c for c in cells if c["target"] == t], "decode_tok_s"),
+                  "tok_per_round_gain_pct": gain([c for c in cells if c["target"] == t], "al_tok_per_round"),
+                  "cells": sum(1 for c in cells if c["target"] == t)} for t in ("lora", "base")}
+expected = 2 * 3 * 2
+for t in ("lora", "base"):
+    have = {g for g in groups if g.startswith(t + "_")}
+    if len(have) != expected // 2:
+        problems.append(f"{t}: {len(have)}/{expected // 2} (mode, T) groups evaluated")
+lg, bg = per_target["lora"]["decode_tok_s_gain_pct"], per_target["base"]["decode_tok_s_gain_pct"]
+if lg is None or lg <= 0.0:
+    problems.append(f"LoRA target: candidate does not beat IncoAI (decode tok/s {lg})")
+if bg is None or bg < -base_tol:
+    problems.append(f"base NVFP4: candidate regresses decode tok/s by more than {base_tol}% ({bg})")
 vs = json.load(open(vs_path)) if os.path.isfile(vs_path) else {}
-summary = {"A": "incoai", "B": cand, "groups": groups, "overall": overall, "cells": rows,
-           "groups_won_by_B": f"{wins}/{len(groups)}",
-           "heldout_tok_per_round_b8": {k: (vs.get("results", {}).get(k) or {}).get("tok_per_round_b8")
-                                         for k in ("step0_init", vs.get("winner"))} if vs else None,
-           "verdict": "ship B" if wins == len(groups) and (overall["decode_tok_s"]["gain_pct"] or 0) > 0
-                      else ("mixed: inspect per-cell deltas" if wins else "keep IncoAI")}
+summary = {"A": "incoai", "B": cand, "per_target": per_target, "groups": summary_groups, "cells": cells,
+           "base_tolerance_pct": base_tol, "problems": problems, "pass": not problems,
+           "heldout_winner": vs.get("winner"), "heldout_delta_vs_step0": vs.get("winner_delta_vs_step0")}
 json.dump(summary, open(os.path.join(eval_dir, "eval_summary.json"), "w"), indent=2)
-def f(x, spec):
-    return "n/a" if x is None else format(x, spec)
-for g, v in groups.items():
-    t, d = v["al_tok_per_round"], v["decode_tok_s"]
-    print(f"[04] {g:10s} tok/round A={f(t['A'], '.3f')} B={f(t['B'], '.3f')} ({f(t['gain_pct'], '+.1f')}%)  "
-          f"decode tok/s A={f(d['A'], '.1f')} B={f(d['B'], '.1f')} ({f(d['gain_pct'], '+.1f')}%)", file=sys.stderr)
-print(f"[04] verdict: {summary['verdict']} (groups won {summary['groups_won_by_B']})", file=sys.stderr)
+fmt = lambda x: "n/a" if x is None else f"{x:+.2f}%"
+for g, v in summary_groups.items():
+    print(f"[04] {g:16s} decode tok/s {fmt(v['decode_tok_s_gain_pct'])}  tok/round {fmt(v['tok_per_round_gain_pct'])}",
+          file=sys.stderr)
+for t, v in per_target.items():
+    print(f"[04] {t.upper():5s} overall decode tok/s {fmt(v['decode_tok_s_gain_pct'])} over {v['cells']} cells",
+          file=sys.stderr)
+for p in problems:
+    print(f"[04] GATE: {p}", file=sys.stderr)
+print(f"[04] verdict: {'SHIP candidate' if not problems else 'KEEP IncoAI'}", file=sys.stderr)
+sys.exit(0 if not problems else 1)
 EOF
 mark_done 04
 log "stage 04 done: $EVAL_DIR/eval_summary.json"

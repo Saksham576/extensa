@@ -174,6 +174,9 @@ struct HiddenDumpChunkSink {
     const uint32_t* scored_positions{nullptr};
     uint32_t total_scored{0u};
     uint16_t* dst_final_hidden_bf16{nullptr};
+    // Tokens that forward_prefill_gpu handed to its internal chunked fallback (tiny VRAM pool). Shared by every
+    // sub_slice so the dump caller can keep them out of GPU-prefill coverage. Null outside dump-hidden.
+    uint32_t* fallback_chunk_rows{nullptr};
 
     int tap_slot_for_layer(uint32_t layer_id) const {
         for (uint32_t i = 0u; i < num_taps; ++i) {

@@ -1479,21 +1479,36 @@ def is_val_sequence(seq_id: int, val_frac: float, salt: str = "dflash2-val-v1") 
     return h < int(val_frac * float(1 << 64))
 
 
-def split_train_val(entries: list[SeqIndexEntry], val_frac: float, val_max_seqs: int
-                    ) -> tuple[list[SeqIndexEntry], list[SeqIndexEntry]]:
-    val = [e for e in entries if e.num_scored >= 2 and is_val_sequence(e.seq_id, val_frac)]
+def split_train_val(entries: list[SeqIndexEntry], val_frac: float, val_max_seqs: int,
+                    groups: dict[int, int] | None = None) -> tuple[list[SeqIndexEntry], list[SeqIndexEntry]]:
+    """Held-out split by task group (seq_id when no groups): every sequence of a held-out group is out of
+    train, even when the val cap drops it from evaluation, so no teacher variant of a val prompt leaks."""
+    def gid(e: SeqIndexEntry) -> int:
+        if groups is None:
+            return e.seq_id
+        if e.seq_id not in groups:
+            raise ValueError(f"seq_id {e.seq_id} has no task group in task_groups.json")
+        return groups[e.seq_id]
+
+    val = [e for e in entries if e.num_scored >= 2 and is_val_sequence(gid(e), val_frac)]
     val.sort(key=lambda e: hashlib.sha256(f"order:{e.seq_id}".encode()).digest())
     val = val[:val_max_seqs] if val_max_seqs > 0 else val
     val_ids = {e.seq_id for e in val}
     train = [e for e in entries if e.num_scored >= 2 and e.seq_id not in val_ids
-             and not is_val_sequence(e.seq_id, val_frac)]
+             and not is_val_sequence(gid(e), val_frac)]
     return train, val
 
 
 def collect_shard_provenance(shard_dirs: list[Path], *, expect_lora_sha256: str | None, allow_no_lora: bool,
-                             expect_kv_mode: str | None) -> dict[str, Any]:
+                             expect_kv_mode: str | None, allow_mixed_lora_base: bool = False) -> dict[str, Any]:
     """Hard guard against null/mixed LoRA dumps: every dump dir needs a manifest.json naming the same
-    adapter SHA-256, KV mode, LoRA scale and base model; a null LoRA is refused unless allow_no_lora."""
+    adapter SHA-256, KV mode, LoRA scale and base model; a null LoRA is refused unless allow_no_lora.
+
+    allow_mixed_lora_base: the one sanctioned mix. Every dir must be EITHER the expected adapter
+    (--expect-lora-sha256, required) OR no adapter (base NVFP4), both teachers must be present, and any
+    other adapter SHA is refused. KV mode and base model must still agree across all dirs."""
+    if allow_mixed_lora_base and not expect_lora_sha256:
+        raise ValueError("--allow-mixed-lora-base requires --expect-lora-sha256 (the only adapter allowed in the mix)")
     per_dir: list[dict[str, Any]] = []
     for d in shard_dirs:
         mp = d / "manifest.json"
@@ -1512,23 +1527,111 @@ def collect_shard_provenance(shard_dirs: list[Path], *, expect_lora_sha256: str 
         print(f"[dflash2-local] shard dir {d}: lora_sha256={sha} kv_mode={row['kv_mode']} "
               f"lora_scale={row['lora_scale']} merged_pairs={row['lora_merged_pairs']} "
               f"seqs={row['total_sequences']} tokens={row['total_tokens']}", flush=True)
-        if sha is None and not allow_no_lora:
-            raise ValueError(f"{d}: dump has NO LoRA (lora_sha256=null). Refusing to train a drafter for the "
-                             "base model; pass --allow-no-lora only if that is really intended.")
-        if expect_lora_sha256 is not None and (sha is None or sha.lower() != expect_lora_sha256.lower()):
-            raise ValueError(f"{d}: lora_sha256={sha!r} != --expect-lora-sha256 {expect_lora_sha256!r}")
+        if allow_mixed_lora_base:
+            if sha is not None and sha.lower() != expect_lora_sha256.lower():
+                raise ValueError(f"{d}: lora_sha256={sha!r} is neither the expected adapter {expect_lora_sha256!r} "
+                                 "nor null (base); --allow-mixed-lora-base admits exactly {expected, null}")
+            row["teacher"] = "base" if sha is None else "lora"
+        else:
+            if sha is None and not allow_no_lora:
+                raise ValueError(f"{d}: dump has NO LoRA (lora_sha256=null). Refusing to train a drafter for the "
+                                 "base model; pass --allow-no-lora only if that is really intended.")
+            if expect_lora_sha256 is not None and (sha is None or sha.lower() != expect_lora_sha256.lower()):
+                raise ValueError(f"{d}: lora_sha256={sha!r} != --expect-lora-sha256 {expect_lora_sha256!r}")
+            row["teacher"] = "base" if sha is None else "lora"
         if expect_kv_mode is not None and row["kv_mode"] != expect_kv_mode:
             raise ValueError(f"{d}: kv_mode={row['kv_mode']!r} != --expect-kv-mode {expect_kv_mode!r}")
         per_dir.append(row)
-    for key in ("lora_sha256", "kv_mode", "lora_scale"):
-        vals = {json.dumps(r[key]) for r in per_dir}
-        if len(vals) > 1:
-            raise ValueError(f"shard dirs disagree on {key}: {sorted(vals)} (refusing to mix dumps)")
+    teachers = sorted({r["teacher"] for r in per_dir})
+    if allow_mixed_lora_base and teachers != ["base", "lora"]:
+        raise ValueError(f"--allow-mixed-lora-base needs both LoRA and base dumps; found only {teachers}")
+    if not allow_mixed_lora_base and len(teachers) > 1:
+        raise ValueError("shard dirs disagree on lora_sha256 (LoRA and base dumps mixed); refusing to mix dumps "
+                         "unless --allow-mixed-lora-base is set")
+    # Within each teacher everything must agree; across teachers only kv_mode and the base model.
+    for t in teachers:
+        grp = [r for r in per_dir if r["teacher"] == t]
+        for key in ("lora_sha256", "kv_mode", "lora_scale"):
+            vals = {json.dumps(r[key]) for r in grp}
+            if len(vals) > 1:
+                raise ValueError(f"{t} shard dirs disagree on {key}: {sorted(vals)} (refusing to mix dumps)")
+    kvs = {json.dumps(r["kv_mode"]) for r in per_dir}
+    if len(kvs) > 1:
+        raise ValueError(f"shard dirs disagree on kv_mode: {sorted(kvs)} (refusing to mix dumps)")
     models = {Path(str(r["model_dir"])).name for r in per_dir}
     if len(models) > 1:
         raise ValueError(f"shard dirs come from different base models: {sorted(models)}")
-    return {"lora_sha256": per_dir[0]["lora_sha256"], "kv_mode": per_dir[0]["kv_mode"],
-            "lora_scale": per_dir[0]["lora_scale"], "dirs": per_dir}
+    lora_rows = [r for r in per_dir if r["teacher"] == "lora"]
+    return {"lora_sha256": lora_rows[0]["lora_sha256"] if lora_rows else None, "kv_mode": per_dir[0]["kv_mode"],
+            "lora_scale": lora_rows[0]["lora_scale"] if lora_rows else per_dir[0]["lora_scale"],
+            "mixed_lora_base": bool(allow_mixed_lora_base), "teachers": teachers, "dirs": per_dir}
+
+
+def verify_parity_receipts(reports: list[Path], teachers: list[str], *, expect_lora_sha256: str | None,
+                           expect_kv_mode: str | None) -> list[dict[str, Any]]:
+    """Every teacher present in the shards needs its own passing Step-0 parity receipt whose manifests name
+    that teacher's adapter (the expected SHA for 'lora', null for 'base') and KV mode."""
+    have: dict[str, dict[str, Any]] = {}
+    for rp in reports:
+        if not rp.is_file():
+            raise FileNotFoundError(f"parity report not found: {rp}")
+        rep_j = json.loads(rp.read_text(encoding="utf-8"))
+        if not isinstance(rep_j, dict) or not rep_j.get("pass"):
+            raise ValueError(f"{rp}: Step-0 parity report is not a pass; refusing to train")
+        prov = rep_j.get("provenance")
+        if not isinstance(prov, dict) or not prov:
+            raise ValueError(f"{rp}: parity report has no manifest provenance")
+        shas = {(v or {}).get("lora_sha256") for v in prov.values()}
+        kvs = {(v or {}).get("kv_mode") for v in prov.values()}
+        if len(shas) != 1 or len(kvs) != 1:
+            raise ValueError(f"{rp}: parity sides disagree on adapter/kv ({shas}, {kvs})")
+        sha, kv = shas.pop(), kvs.pop()
+        if expect_kv_mode is not None and kv != expect_kv_mode:
+            raise ValueError(f"{rp}: parity kv_mode={kv!r} != expected {expect_kv_mode!r}")
+        if sha is None:
+            teacher = "base"
+        elif expect_lora_sha256 is not None and str(sha).lower() == expect_lora_sha256.lower():
+            teacher = "lora"
+        else:
+            raise ValueError(f"{rp}: parity receipt is for adapter {sha!r}, not the expected {expect_lora_sha256!r}")
+        if teacher in have:
+            raise ValueError(f"{rp}: second parity receipt for teacher {teacher!r}")
+        have[teacher] = {"teacher": teacher, "path": str(rp), "kld_mean": rep_j.get("logits", {}).get("mean_kld"),
+                         "gate_mode": rep_j.get("kld_gate_mode")}
+    missing = [t for t in teachers if t not in have]
+    if missing:
+        raise ValueError(f"no passing parity receipt for teacher(s) {missing} (pass one --parity-report per teacher)")
+    extra = [t for t in have if t not in teachers]
+    if extra:
+        raise ValueError(f"parity receipt(s) for teacher(s) {extra} that have no shards")
+    return [have[t] for t in teachers]
+
+
+def load_task_groups(shard_dirs: list[Path], require: bool) -> dict[int, int] | None:
+    """seq_id -> task_group_id from each dump dir's task_groups.json (written by 02_dump_hidden_parallel.sh).
+    Teacher variants of one prompt share a group, so the held-out split is group-disjoint."""
+    groups: dict[int, int] = {}
+    seen = 0
+    for d in shard_dirs:
+        gp = d / "task_groups.json"
+        if not gp.is_file():
+            continue
+        seen += 1
+        g = json.loads(gp.read_text(encoding="utf-8"))
+        if g.get("format") != "extensa_task_groups_v1":
+            raise ValueError(f"{gp}: unknown format {g.get('format')!r}")
+        for k, v in g["groups"].items():
+            sid = int(k)
+            if sid in groups and groups[sid] != int(v):
+                raise ValueError(f"{gp}: seq_id {sid} mapped to two task groups")
+            groups[sid] = int(v)
+    if seen == 0:
+        if require:
+            raise ValueError("mixed-teacher training needs task_groups.json in every dump dir (group-disjoint split)")
+        return None
+    if seen != len(shard_dirs):
+        raise ValueError(f"task_groups.json present in {seen}/{len(shard_dirs)} dump dirs; all or none")
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -1835,6 +1938,75 @@ def run_validation(comp: dict[str, Any], model: Any, val_entries: list[SeqIndexE
     return out
 
 
+def synthetic_preflight_sequence(seq_len: int, n_scored: int, layers: list[int], hidden: int, vocab: int,
+                                 seed: int = 0) -> ShardSequence:
+    """Worst-case-shaped sequence for the memory preflight: taps over the whole sequence (tap_span_start 0),
+    the last n_scored positions scored, FP8 taps with unit scales."""
+    rng = np.random.default_rng(seed)
+    toks = rng.integers(100, min(vocab, 200000), size=seq_len, dtype=np.int32)
+    mask = np.zeros(seq_len, dtype=np.uint8)
+    mask[seq_len - n_scored - 1: seq_len - 1] = 1
+    T = len(layers)
+    raw = rng.integers(0, 0x40, size=(seq_len, T, hidden), dtype=np.uint8) | \
+        (rng.integers(0, 2, size=(seq_len, T, hidden), dtype=np.uint8) << 7)
+    return ShardSequence(seq_id=1, seq_len=seq_len, tap_span_start=0, tap_span_len=seq_len, num_scored=int(mask.sum()),
+                         token_ids=toks, scored_mask=mask, taps_f32=None,
+                         final_hidden_f32=rng.standard_normal((int(mask.sum()), hidden)).astype(np.float32) * 0.5,
+                         tap_layers=list(layers), taps_raw=raw, tap_scales=np.ones((seq_len, T), dtype=np.float32),
+                         tap_fp8=True)
+
+
+def run_preflight(comp: dict[str, Any], model: Any, opt: Any, embed_w: Any, lm_head_w: Any, device: Any, cfg: Any,
+                  args: argparse.Namespace, ctx: Any) -> int:
+    """--preflight-32k: one BF16 step (incl. AdamW state allocation) and one NVFP4-QAT step on a synthetic
+    --preflight-seq-len sequence with the run's exact --max-anchors / --loss-chunk, reporting peak memory, so a
+    32K OOM surfaces in seconds instead of hours in. Writes nothing."""
+    import torch  # type: ignore
+
+    seq = synthetic_preflight_sequence(args.preflight_seq_len, min(args.preflight_seq_len - 2, 8192),
+                                       cfg.target_layer_ids, cfg.hidden_size, cfg.vocab_size, seed=args.seed)
+    step = comp["sequence_step_backward"]
+    out: dict[str, Any] = {"seq_len": seq.seq_len, "max_anchors": args.max_anchors, "loss_chunk": args.loss_chunk}
+    cuda = device.type == "cuda"
+    for phase in ("bf16", "qat"):
+        if phase == "qat":
+            out["qat_linears"] = model.set_nvfp4_qat(True, skip_sensitive=args.qat_skip_sensitive)
+        if cuda:
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        t0 = time.time()
+        rng = np.random.default_rng([int(args.seed), 0, 1])
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(args.seed))
+        st = step(model, seq, embed_w, lm_head_w, device, args.max_anchors, args.slot_gamma, args.selector_weight,
+                  args.loss_chunk, 1.0, rng, eal_weight=args.eal_weight, chain_anchor_frac=args.chain_anchor_frac,
+                  pred_sample_prob=args.pred_sample_prob, bf16_amp=not args.no_bf16_amp, torch_gen=gen)
+        if st["rows"] <= 0:
+            raise RuntimeError(f"preflight {phase}: no loss rows")
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        if not grads or not all(bool(torch.isfinite(g).all()) for g in grads):
+            raise RuntimeError(f"preflight {phase}: missing or non-finite gradients")
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        rec = {"rows": int(st["rows"]), "sec": round(time.time() - t0, 2)}
+        if cuda:
+            torch.cuda.synchronize(device)
+            total = torch.cuda.get_device_properties(device).total_memory
+            peak = torch.cuda.max_memory_reserved(device)
+            rec.update({"peak_reserved_gib": round(peak / 2**30, 2), "device_gib": round(total / 2**30, 2),
+                        "headroom_frac": round(1.0 - peak / total, 3)})
+            if peak > args.preflight_max_frac * total:
+                print(f"[preflight] FAIL {phase}: peak {peak / 2**30:.2f} GiB > {args.preflight_max_frac:.0%} of "
+                      f"{total / 2**30:.2f} GiB; lower --max-anchors / --loss-chunk", flush=True)
+                return 3
+        out[phase] = rec
+    print(f"[preflight] PASS {json.dumps(out)}", flush=True)
+    if ctx.enabled:
+        import torch.distributed as dist  # type: ignore
+        dist.destroy_process_group()
+    return 0
+
+
 def train_main(args: argparse.Namespace) -> int:
     torch, nn, _ = _import_torch()
     from safetensors.torch import load_file  # type: ignore
@@ -1859,11 +2031,19 @@ def train_main(args: argparse.Namespace) -> int:
 
     shard_dirs: list[Path] = list(args.shards_dir)
     provenance = collect_shard_provenance(shard_dirs, expect_lora_sha256=args.expect_lora_sha256,
-                                          allow_no_lora=args.allow_no_lora, expect_kv_mode=args.expect_kv_mode)
-    parity = inspect_shards_provenance(shard_dirs[0], require_parity_pass=args.require_parity_receipt,
-                                       parity_report_path=args.parity_report)
-    provenance["parity"] = {k: parity[k] for k in ("parity_passed", "parity_report_path", "parity_kld_mean",
-                                                    "parity_gate_mode")}
+                                          allow_no_lora=args.allow_no_lora, expect_kv_mode=args.expect_kv_mode,
+                                          allow_mixed_lora_base=args.allow_mixed_lora_base)
+    for row in provenance["dirs"]:
+        # Per dir, with that dir's expected adapter (None for base dumps) so nothing is left unchecked.
+        inspect_shards_provenance(Path(row["dir"]),
+                                  expected_lora_sha256=args.expect_lora_sha256 if row["teacher"] == "lora" else None)
+    reports = list(args.parity_report or [])
+    if args.require_parity_receipt and not reports:
+        raise ValueError("--require-parity-receipt set but no --parity-report given")
+    provenance["parity"] = verify_parity_receipts(reports, provenance["teachers"],
+                                                  expect_lora_sha256=args.expect_lora_sha256,
+                                                  expect_kv_mode=args.expect_kv_mode) if reports else []
+    task_groups = load_task_groups(shard_dirs, require=args.allow_mixed_lora_base)
 
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1871,7 +2051,7 @@ def train_main(args: argparse.Namespace) -> int:
 
     cfg = DFlash2Config.from_dir(args.init_drafter)
     index = build_sequence_index(shard_dirs, cfg.target_layer_ids, cfg.hidden_size)
-    train_entries, val_entries = split_train_val(index.entries, args.val_frac, args.val_max_seqs)
+    train_entries, val_entries = split_train_val(index.entries, args.val_frac, args.val_max_seqs, task_groups)
     if not train_entries:
         raise ValueError("no trainable sequences after the held-out split")
 
@@ -1895,6 +2075,25 @@ def train_main(args: argparse.Namespace) -> int:
     qat_start_step = total_steps - qat_steps_planned
     warmup_steps = max(1, int(round(total_steps * args.warmup_frac)))
     val_every = max(1, int(round(total_steps * args.val_every_frac))) if args.val_every_frac > 0.0 else 0
+    if task_groups is not None:
+        tg_val = {task_groups[e.seq_id] for e in val_entries}
+        tg_train = {task_groups[e.seq_id] for e in train_entries}
+        if tg_val & tg_train:
+            raise AssertionError(f"{len(tg_val & tg_train)} task groups in both train and val (split leak)")
+    teacher_of = {}
+    for row in provenance["dirs"]:
+        teacher_of[row["dir"]] = row["teacher"]
+    if args.dry_run:
+        # Validation only: provenance, receipts, index and split are checked; nothing is loaded or written.
+        if ctx.is_main:
+            plan = {"world": ctx.world, "train_sequences": len(train_entries), "val_sequences": len(val_entries),
+                    "steps_per_epoch": steps_per_epoch, "total_steps": total_steps, "qat_start_step": qat_start_step,
+                    "teachers": provenance["teachers"], "mixed_lora_base": provenance["mixed_lora_base"],
+                    "task_groups": task_groups is not None, "parity_receipts": provenance["parity"]}
+            print(f"[dflash2-local] DRY-RUN OK {json.dumps(plan)}", flush=True)
+        if ctx.enabled:
+            dist.destroy_process_group()
+        return 0
 
     model = DFlash2DraftModel(cfg).to(device=device, dtype=torch.float32)
     init_sd = load_file(str(args.init_drafter / "model.safetensors"))
@@ -1917,6 +2116,8 @@ def train_main(args: argparse.Namespace) -> int:
                                                     codebook_lr_scale=args.codebook_lr_scale)
     opt = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
     params = [p for p in model.parameters()]
+    if args.preflight_32k:
+        return run_preflight(comp, model, opt, embed_w, lm_head_w, device, cfg, args, ctx)
     if ctx.is_main:
         args.out_dir.mkdir(parents=True, exist_ok=True)
     if ctx.enabled:
@@ -2029,6 +2230,7 @@ def train_main(args: argparse.Namespace) -> int:
 
     pool = ThreadPoolExecutor(max_workers=max(1, args.prefetch))
     exit_code = 0
+    finished = False  # only a clean finish may enter the final collective barrier
     try:
         val_named["step0_init"] = validate("step0_init", None)
         step_t0 = time.time()
@@ -2050,6 +2252,8 @@ def train_main(args: argparse.Namespace) -> int:
                     ema = ModelEMA(model, decay=args.ema_decay)
                     qat_active = True
                     log(f"enabled NVFP4 4/6 QAT STE on {n_qat} linears at step {global_step} (fresh QAT EMA)")
+                if args.test_fail_rank == ctx.rank and global_step == 1:
+                    raise RuntimeError(f"injected failure on rank {ctx.rank} (--test-fail-rank)")
                 acc = new_accum_stats()
                 contrib = 0
                 for m in range(accum):
@@ -2116,8 +2320,9 @@ def train_main(args: argparse.Namespace) -> int:
             ckpt_of = {"step0_init": str(args.init_drafter), "bf16_pre_qat_ema": str(args.out_dir / "ckpt-pre-qat"),
                        final_label: str(args.out_dir / "ckpt-final"),
                        final_label + "_ema": str(args.out_dir / "ckpt-ema")}
-            cands = {k: v for k, v in val_named.items() if v and k != "step0_init"}
-            winner = max(cands, key=lambda k: cands[k]["score"]) if cands else None
+            # The IncoAI init competes too: a trained checkpoint only wins by beating it on held-out.
+            cands = {k: v for k, v in val_named.items() if v}
+            winner = max(cands, key=lambda k: (cands[k]["score"], k == "step0_init")) if cands else None
             base = val_named.get("step0_init") or {}
             summary = {
                 "format": "extensa_dflash2_val_summary_v1",
@@ -2126,6 +2331,7 @@ def train_main(args: argparse.Namespace) -> int:
                 "lora_sha256": provenance["lora_sha256"], "kv_mode": provenance["kv_mode"],
                 "val_sequences": len(val_entries), "results": val_named, "checkpoints": ckpt_of,
                 "winner": winner, "winner_checkpoint": ckpt_of.get(winner) if winner else None,
+                "winner_is_init": winner == "step0_init",
                 "winner_delta_vs_step0": (
                     {k: round(cands[winner][k] - base[k], 5) for k in
                      ("score", "tok_per_round_b8", "tok_per_round_mode0", "tok_per_round_mode2", "deep_slots_5_7_acc")}
@@ -2141,16 +2347,20 @@ def train_main(args: argparse.Namespace) -> int:
             print(f"[dflash2-local] val_summary.json: winner={winner} -> {summary['winner_checkpoint']} "
                   f"delta={summary['winner_delta_vs_step0']} qat_helped={summary['qat_helped']}", flush=True)
         write_manifest(interrupted=False)
+        finished = True
     except KeyboardInterrupt:
         save(ema.export_state_dict_bf16(), "ckpt-interrupt", {"reason": "signal_interrupt", "signal": stop_sig[0]})
         write_manifest(interrupted=True)
         log(f"stopped by signal {stop_sig[0]} at step {global_step}; EMA saved to ckpt-interrupt")
         exit_code = 128 + (stop_sig[0] or signal.SIGINT)
+        finished = True  # every rank saw the same all-reduced stop flag, so all ranks reach this point together
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
-        if ctx.enabled and exit_code == 0:
+        # On an exception the peers may be blocked in a collective: never barrier here; main() hard-exits
+        # the failing rank so torchrun tears the whole job down instead of hanging.
+        if ctx.enabled and finished and exit_code == 0:
             dist.barrier()
             dist.destroy_process_group()
     return exit_code
@@ -2424,7 +2634,8 @@ def _write_smoke_shard(path: Path, seqs: list[dict[str, Any]], H: int, layers: l
             fh.write(f32_to_bf16_u16_np(s["hid"]).tobytes())
 
 
-def build_smoke_fixture(root: Path, *, lora_sha: str | None = "ab" * 32) -> dict[str, Any]:
+def build_smoke_fixture(root: Path, *, lora_sha: str | None = "ab" * 32, sid0: int = 1000,
+                        task_groups: bool = False) -> dict[str, Any]:
     """Tiny but complete trainer fixture: drafter dir, base-model embeds, lm_head, 2 dump dirs + manifests."""
     torch, _, _ = _import_torch()
     from safetensors.torch import save_file  # type: ignore
@@ -2462,7 +2673,7 @@ def build_smoke_fixture(root: Path, *, lora_sha: str | None = "ab" * 32) -> dict
     f32_to_bf16_u16_np(lm_head).tofile(lm_path)
     lm_rt = bf16_u16_to_f32_np(f32_to_bf16_u16_np(lm_head))
     dirs = []
-    sid = 1000
+    sid = sid0
     for d in range(2):
         dd = root / f"dump_gpu{d}"
         dd.mkdir()
@@ -2488,6 +2699,10 @@ def build_smoke_fixture(root: Path, *, lora_sha: str | None = "ab" * 32) -> dict
             "lora_scale": 1.0, "lora_merged_pairs": 160, "kv_mode": "int4", "ctx": 32768, "max_seq_len": 32768,
             "total_sequences": len(seqs), "total_tokens": int(sum(len(s["token_ids"]) for s in seqs)),
             "shards": [{"file": "shard_00000.bin"}]}), encoding="utf-8")
+        if task_groups:
+            # Teacher variants of prompt k share task group k (same scheme as 02_dump_hidden_parallel.sh).
+            (dd / "task_groups.json").write_text(json.dumps({"format": "extensa_task_groups_v1", "groups": {
+                str(x["seq_id"]): 500 + (x["seq_id"] - sid0) for x in seqs}}), encoding="utf-8")
         dirs.append(dd)
     return {"drafter": drafter, "base": base, "lm_head": lm_path, "dirs": dirs}
 
@@ -2599,7 +2814,10 @@ def smoke_test(world: int) -> int:
         summ = json.loads((out1 / "val_summary.json").read_text())
         for key in ("step0_init", "bf16_pre_qat_ema", "qat_final", "qat_final_ema"):
             assert key in summ["results"] and summ["results"][key]["full_window_anchors"] > 0, (key, summ)
-        assert summ["winner"] in ("bf16_pre_qat_ema", "qat_final", "qat_final_ema"), summ["winner"]
+        assert summ["winner"] in ("step0_init", "bf16_pre_qat_ema", "qat_final", "qat_final_ema"), summ["winner"]
+        best = max(v["score"] for v in summ["results"].values() if v)
+        assert summ["results"][summ["winner"]]["score"] == best, "winner must be the best held-out score, init included"
+        assert summ["winner_is_init"] == (summ["winner"] == "step0_init")
         assert summ["lora_sha256"] == "ab" * 32 and len(summ["history"]) >= 1
         names = set(expected_dflash2_tensor_names(5))
         for ck in ("ckpt-final", "ckpt-ema", "ckpt-pre-qat"):
@@ -2612,6 +2830,90 @@ def smoke_test(world: int) -> int:
         assert any(not torch.equal(init_sd[k], fin_sd[k]) for k in names), "training must change the weights"
         man = json.loads((out1 / "manifest.json").read_text())
         assert man["qat_steps"] >= 1 and man["run"]["grad_accum_per_rank"] == 2
+
+        # --dry-run validates everything and writes nothing; --preflight-32k (short here) writes nothing.
+        out_dry = root / "out_dry"
+        assert main(smoke_train_argv(fx, out_dry, 2) + ["--dry-run"]) == 0 and not out_dry.exists()
+        out_pf = root / "out_pf"
+        assert main(smoke_train_argv(fx, out_pf, 2) + ["--preflight-32k", "--preflight-seq-len", "80"]) == 0
+        assert not out_pf.exists(), "preflight must not write"
+
+        # Mixed LoRA v071 + base teachers: exactly {expected, null}, both receipts, group-disjoint split.
+        mix_root = root / "mix"
+        mix_root.mkdir()
+        fxl = build_smoke_fixture(mix_root / "lora", sid0=1000, task_groups=True)
+        fxb = build_smoke_fixture(mix_root / "base", lora_sha=None, sid0=5000, task_groups=True)
+        fxo = build_smoke_fixture(mix_root / "other", lora_sha="cd" * 32, sid0=9000, task_groups=True)
+        mixed_dirs = fxl["dirs"] + fxb["dirs"]
+        prov = collect_shard_provenance(mixed_dirs, expect_lora_sha256="ab" * 32, allow_no_lora=False,
+                                        expect_kv_mode="int4", allow_mixed_lora_base=True)
+        assert prov["teachers"] == ["base", "lora"] and prov["lora_sha256"] == "ab" * 32
+        for dirs_, kw, needle in (
+            (fxl["dirs"] + fxo["dirs"], {"expect_lora_sha256": "ab" * 32}, "neither the expected adapter"),
+            (mixed_dirs, {"expect_lora_sha256": None}, "requires --expect-lora-sha256"),
+            (fxl["dirs"], {"expect_lora_sha256": "ab" * 32}, "needs both LoRA and base"),
+        ):
+            try:
+                collect_shard_provenance(dirs_, allow_no_lora=False, expect_kv_mode=None, allow_mixed_lora_base=True, **kw)
+                raise AssertionError(f"mixed guard should fail: {needle}")
+            except ValueError as e:
+                assert needle in str(e), str(e)
+
+        def receipt(path: Path, sha: str | None, ok: bool = True) -> Path:
+            side = {"lora_sha256": sha, "kv_mode": "int4"}
+            path.write_text(json.dumps({"pass": ok, "provenance": {"prefill": side, "decode": side},
+                                        "logits": {"mean_kld": 0.01}, "kld_gate_mode": "paired_noise_floor"}))
+            return path
+        r_l, r_b = receipt(mix_root / "r_lora.json", "ab" * 32), receipt(mix_root / "r_base.json", None)
+        assert len(verify_parity_receipts([r_l, r_b], ["base", "lora"], expect_lora_sha256="ab" * 32,
+                                          expect_kv_mode="int4")) == 2
+        for reps_, needle in (([r_l], "teacher(s) ['base']"),
+                              ([r_l, receipt(mix_root / "r_bad.json", "cd" * 32)], "not the expected"),
+                              ([r_l, receipt(mix_root / "r_fail.json", None, ok=False)], "not a pass")):
+            try:
+                verify_parity_receipts(reps_, ["base", "lora"], expect_lora_sha256="ab" * 32, expect_kv_mode="int4")
+                raise AssertionError(f"receipt guard should fail: {needle}")
+            except ValueError as e:
+                assert needle in str(e), str(e)
+        groups = load_task_groups(mixed_dirs, require=True)
+        midx = build_sequence_index(mixed_dirs, [19, 23, 27, 31, 35], 64)
+        mtr, mva = split_train_val(midx.entries, 0.25, 0, groups)
+        g_tr, g_va = {groups[e.seq_id] for e in mtr}, {groups[e.seq_id] for e in mva}
+        assert mva and mtr and not (g_tr & g_va), "task groups must not straddle train/val"
+        assert {e.seq_id for e in mva} == {e.seq_id for e in midx.entries if groups[e.seq_id] in g_va
+                                          and e.num_scored >= 2}, "both teacher variants of a val group are val"
+        try:
+            load_task_groups(mixed_dirs[:1] + [fx["dirs"][0]], require=True)
+            raise AssertionError("partial task_groups.json must be refused")
+        except ValueError as e:
+            assert "all or none" in str(e), str(e)
+        mix_argv = [a for a in smoke_train_argv(fx, root / "out_mix", 2) if a not in ("--shards-dir",)]
+        mix_argv = [a for a in mix_argv if not a.startswith(str(root / "dump_gpu"))]
+        for d in mixed_dirs:
+            mix_argv += ["--shards-dir", str(d)]
+        mix_argv += ["--allow-mixed-lora-base", "--parity-report", str(r_l), "--parity-report", str(r_b),
+                     "--require-parity-receipt", "--epochs", "1"]
+        assert main(mix_argv) == 0
+        msum = json.loads((root / "out_mix" / "val_summary.json").read_text())
+        mman = json.loads((root / "out_mix" / "manifest.json").read_text())
+        assert mman["provenance"]["mixed_lora_base"] and len(mman["provenance"]["parity"]) == 2, mman["provenance"]
+        try:
+            main([a for a in mix_argv if a != "--allow-mixed-lora-base"] + ["--out-dir", str(root / "out_mix2")])
+            raise AssertionError("mixed dumps without --allow-mixed-lora-base must be refused")
+        except ValueError as e:
+            assert "NO LoRA" in str(e) or "disagree on lora_sha256" in str(e), str(e)
+        try:  # even with --allow-no-lora, an unsanctioned LoRA+base mix is refused
+            main([a for a in mix_argv if a != "--allow-mixed-lora-base"] + ["--allow-no-lora", "--out-dir",
+                                                                             str(root / "out_mix3")])
+            raise AssertionError("LoRA+base mix without --allow-mixed-lora-base must be refused")
+        except ValueError as e:
+            assert "expect-lora-sha256" in str(e) or "disagree on lora_sha256" in str(e), str(e)
+        try:  # and without any expected SHA the teachers still may not mix
+            collect_shard_provenance(mixed_dirs, expect_lora_sha256=None, allow_no_lora=True, expect_kv_mode=None)
+            raise AssertionError("LoRA+base mix must be refused")
+        except ValueError as e:
+            assert "disagree on lora_sha256" in str(e), str(e)
+        assert msum["winner"] is not None
 
         if world > 1:
             import subprocess
@@ -2644,7 +2946,17 @@ def smoke_test(world: int) -> int:
                 worst = max(float((sd1[k].float() - sd2[k].float()).abs().max()) for k in names)
                 assert worst < 5e-3, f"world={world} weights diverge from world=1 (max abs diff {worst})"
                 print(f"[smoke] torchrun world={world} matches world=1 (max abs weight diff {worst:.2e})")
-    print("PASS: train_dflash2_local --smoke-test (guards, index/split, simulators, LR schedule, "
+                # A rank that raises mid-step must take the whole job down, not hang its peer in all_reduce.
+                t_f = time.time()
+                cmd_f = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={world}",
+                         str(Path(__file__).resolve())] + smoke_train_argv(fx, root / "out_fail", 2) + [
+                         "--test-fail-rank", "1", "--dist-timeout-min", "10"]
+                pf = subprocess.run(cmd_f, env=env, capture_output=True, text=True, timeout=300)
+                assert pf.returncode != 0 and "injected failure on rank 1" in pf.stderr, (pf.returncode, pf.stderr[-2000:])
+                assert not (root / "out_fail" / "val_summary.json").exists()
+                print(f"[smoke] injected rank-1 failure aborted the job in {time.time() - t_f:.0f}s (no hang)")
+    print("PASS: train_dflash2_local --smoke-test (guards, index/split, simulators, LR schedule, dry-run + "
+          "preflight write nothing, rank-failure abort, mixed LoRA/base guard + receipts + group-disjoint split + mixed run, "
           f"train+QAT+val+export{', multi-process equivalence' if world > 1 else ''})")
     return 0
 
@@ -2688,7 +3000,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--expect-lora-sha256", type=str, default=None, help="Require every manifest lora_sha256 to match")
     ap.add_argument("--allow-no-lora", action="store_true", help="Permit dumps made WITHOUT a LoRA (base-model drafter)")
     ap.add_argument("--expect-kv-mode", choices=["int8", "int4"], default=None, help="Require every manifest kv_mode")
-    ap.add_argument("--parity-report", type=Path, default=None, help="Passing verify_dump_hidden_parity.py JSON report")
+    ap.add_argument("--parity-report", type=Path, action="append", default=None,
+                    help="Passing verify_dump_hidden_parity.py JSON report; one per teacher (repeatable)")
+    ap.add_argument("--allow-mixed-lora-base", action="store_true",
+                    help="Admit exactly {--expect-lora-sha256 adapter, base/null} dumps (both required, each with its "
+                         "own parity receipt and task_groups.json for a group-disjoint split)")
+    ap.add_argument("--preflight-32k", action="store_true",
+                    help="One synthetic BF16 + NVFP4-QAT step at --preflight-seq-len, report peak memory, exit")
+    ap.add_argument("--preflight-seq-len", type=int, default=32768)
+    ap.add_argument("--preflight-max-frac", type=float, default=0.92,
+                    help="Fail the preflight when peak reserved memory exceeds this fraction of the device")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Validate provenance, receipts, index and split; load no weights and write nothing")
     ap.add_argument("--require-parity-receipt", action="store_true", help="Refuse to train without a passing parity report")
     ap.add_argument("--val-frac", type=float, default=0.025, help="Held-out fraction by sequence id (default 0.025)")
     ap.add_argument("--val-max-seqs", type=int, default=384, help="Cap on held-out sequences evaluated (default 384)")
@@ -2702,6 +3025,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dist-timeout-min", type=int, default=30, help="torch.distributed collective timeout (minutes)")
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--test-fail-rank", type=int, default=-1, help=argparse.SUPPRESS)  # smoke test: abort path
     ap.add_argument("--self-test", action="store_true", help="Run the built-in unit self-test")
     ap.add_argument("--smoke-test", action="store_true", help="Run the end-to-end CPU smoke test (needs torch)")
     ap.add_argument("--smoke-world", type=int, default=2, help="Processes for the smoke test torchrun check (1 skips)")
@@ -2724,7 +3048,22 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--qat-frac must be in [0, 1)")
     if args.prefetch < 1 or args.global_batch < 1:
         ap.error("--prefetch and --global-batch must be >= 1")
-    return train_main(args)
+    try:
+        return train_main(args)
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, SystemExit):
+            raise
+        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+            # A raising rank must not unwind into collectives its peers will never join; hard-exit so torchrun
+            # sees the failure and terminates every worker (no hang until the NCCL timeout).
+            import traceback
+            traceback.print_exc()
+            print(f"[dflash2-local] rank {os.environ.get('RANK', '?')} FAILED: {exc!r}; aborting the job",
+                  file=sys.stderr, flush=True)
+            sys.stderr.flush()
+            sys.stdout.flush()
+            os._exit(1)
+        raise
 
 
 if __name__ == "__main__":

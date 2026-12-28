@@ -1384,13 +1384,20 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     // Provenance: hash the LoRA adapter before loading so the manifest proves which adapter produced the taps.
     std::string lora_sha256;
     std::string lora_path;
+    std::string lora_config_sha256;
     if (!lora_dir.empty()) {
+        const std::string cfg_path = (std::filesystem::path(lora_dir) / "adapter_config.json").string();
+        if (!core::sha256_file(cfg_path, lora_config_sha256, err)) {
+            std::fprintf(stderr, "error: --lora %s: %s\n", lora_dir.c_str(), err.c_str());
+            return 2;
+        }
         lora_path = (std::filesystem::path(lora_dir) / "adapter_model.safetensors").string();
         if (!core::sha256_file(lora_path, lora_sha256, err)) {
             std::fprintf(stderr, "error: --lora %s: %s\n", lora_dir.c_str(), err.c_str());
             return 2;
         }
-        std::fprintf(stderr, "[extensa] dump-hidden: LoRA %s sha256=%s\n", lora_path.c_str(), lora_sha256.c_str());
+        std::fprintf(stderr, "[extensa] dump-hidden: LoRA %s sha256=%s config_sha256=%s\n", lora_path.c_str(),
+                     lora_sha256.c_str(), lora_config_sha256.c_str());
     }
 
     std::error_code ec;
@@ -1433,6 +1440,9 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     }
     eng.set_deterministic_promotions(true);
     eng.set_deterministic_prefill(true);
+    // Load-wave marker: weights are on the GPU and the engine is initialised, so the next staggered
+    // dump-hidden process may start loading (tools/runpod_dflash2/02_dump_hidden_parallel.sh waits for it).
+    std::fprintf(stderr, "[extensa] dump-hidden: engine ready\n");
 
     if (!dump_lm_head_path.empty()) {
         const auto lm_parent = std::filesystem::path(dump_lm_head_path).parent_path();
@@ -1571,9 +1581,11 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     if (lora_dir.empty()) {
         mfs << "  \"lora_path\": null,\n";
         mfs << "  \"lora_sha256\": null,\n";
+        mfs << "  \"lora_config_sha256\": null,\n";
     } else {
         mfs << "  \"lora_path\": \"" << json_escape_str(lora_path) << "\",\n";
         mfs << "  \"lora_sha256\": \"" << lora_sha256 << "\",\n";
+        mfs << "  \"lora_config_sha256\": \"" << lora_config_sha256 << "\",\n";
     }
     mfs << "  \"lora_scale\": " << lora_scale << ",\n";
     mfs << "  \"lora_effective_scale\": " << w.lora_effective_scale << ",\n";

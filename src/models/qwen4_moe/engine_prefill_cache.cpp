@@ -311,13 +311,17 @@ bool Qwen4Engine::forward_batch_dump_hidden(const int32_t* token_ids,
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
             if (plan.mega_batch >= gpu_prefill_min && chunk >= gpu_prefill_min) {
+                uint32_t fallback_rows = 0u;
                 HiddenDumpChunkSink sub = base_sink.sub_slice(off);
+                sub.fallback_chunk_rows = &fallback_rows;
                 if (!forward_prefill_gpu(token_ids + off, chunk, /*compute_last_logits=*/false, err,
                                          cancel, out_cancelled, nullptr, nullptr, 0u, nullptr,
                                          /*defer_restore=*/next_uses_gpu_pf, &sub)) {
                     return false;
                 }
-                out.gpu_prefill_rows += chunk;
+                EXTENSA_ASSERT(fallback_rows <= chunk);
+                out.gpu_prefill_rows += chunk - fallback_rows;
+                out.chunk_rows += fallback_rows;
             } else {
                 // <96-token tail or tiny-VRAM fallback: flush deferred slots and capture every tail token via forward_chunk!
                 if (!flush_deferred_borrowed_slots(err)) return false;

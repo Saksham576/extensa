@@ -784,9 +784,14 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 err = "cancelled";
                 return false;
             }
-            const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, batch - off);
+            // dump-hidden: B <= 8 keeps the deterministic stream8 MoE path (B = 9..16 uses float atomics), and the
+            // rows are reported back so they are never credited as GPU-prefill coverage.
+            constexpr uint32_t kDumpFallbackChunk = 8u;
+            const uint32_t cap = dump_sink ? kDumpFallbackChunk : kMaxDecodeChunk;
+            const uint32_t c = std::min<uint32_t>(cap, batch - off);
             HiddenDumpChunkSink sub_sink{};
             if (dump_sink) sub_sink = dump_sink->sub_slice(off);
+            if (dump_sink && dump_sink->fallback_chunk_rows) *dump_sink->fallback_chunk_rows += c;
             if (!forward_chunk(token_ids + off, c, (off + c == batch) && compute_last_logits, err,
                                false, false, nullptr, nullptr, nullptr, 0u, 0u,
                                vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,

@@ -25,9 +25,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 N=$(detect_gpus)
-log "GPUs: $N x $(gpu_name); WORK=$WORK"
-mkdir -p "$MODELS" "$LOG_DIR" "$(dirname "$PROMPTS")"
-require_free_gb "$WORK" 700 "setup (weights ~30 GB + gen ~5 GB + dumps ~500 GB + ckpts)"
+log "GPUs: $N x $(gpu_name); WORK_ROOT=$WORK_ROOT RUN_DIR=$RUN_DIR"
+mkd "$MODELS" "$(dirname "$PROMPTS")"
+require_free_gb "$WORK_ROOT" 700 "setup (weights ~30 GB + gen ~5 GB + dumps ~500 GB + ckpts)"
 
 # ---------- deps ----------
 if [[ "$SKIP_APT" == "0" ]]; then
@@ -68,9 +68,9 @@ if [[ "$SKIP_BUILD" == "0" ]]; then
         run "$PY" configure.py --models=qwen4_moe
         run ninja
         run ./build/extensa-test --cpu-only
-    ) > "$LOG_DIR/00_build.log" 2>&1 &
+    ) >> "$(logf 00_build.log)" 2>&1 &
     build_pid=$!
-    log "build started (pid $build_pid, log $LOG_DIR/00_build.log)"
+    log "build started (pid $build_pid)"
 fi
 
 # ---------- prompts (CPU-bound, concurrent) ----------
@@ -88,9 +88,9 @@ else
             --input "general=$INPUTS_DIR/of10k_reasoning.jsonl" \
             --swe-bench "$INPUTS_DIR/swe-bench.jsonl" --showdown "$INPUTS_DIR/showdown.jsonl" \
             --output "$PROMPTS"
-    ) > "$LOG_DIR/00_prompts.log" 2>&1 &
+    ) >> "$(logf 00_prompts.log)" 2>&1 &
     prompts_pid=$!
-    log "prepare_prompts started (pid $prompts_pid, log $LOG_DIR/00_prompts.log)"
+    log "prepare_prompts started (pid $prompts_pid)"
 fi
 
 # ---------- downloads (parallel, hf_transfer) ----------
@@ -108,13 +108,13 @@ EOF
 
 dl_pids=()
 if [[ "$SKIP_DOWNLOAD" == "0" ]]; then
-    hf_get RadixArk/Qwen4-35B-A3B-NVFP4 "$MODEL_DIR" > "$LOG_DIR/00_dl_model.log" 2>&1 & dl_pids+=($!)
-    hf_get incoai/Qwen4-35B-A3B-DFlash2 "$INCOAI_DIR" > "$LOG_DIR/00_dl_incoai.log" 2>&1 & dl_pids+=($!)
+    hf_get RadixArk/Qwen4-35B-A3B-NVFP4 "$MODEL_DIR" >> "$(logf 00_dl_model.log)" 2>&1 & dl_pids+=($!)
+    hf_get incoai/Qwen4-35B-A3B-DFlash2 "$INCOAI_DIR" >> "$(logf 00_dl_incoai.log)" 2>&1 & dl_pids+=($!)
     if [[ -s "$LORA_DIR/adapter_model.safetensors" ]]; then
         log "LoRA present in $LORA_DIR (uploaded); not downloading"
     else
         [[ -n "${HF_TOKEN:-}" || "$DRY_RUN" == "1" ]] || die "LoRA repo is private: export HF_TOKEN (read) or upload the adapter into $LORA_DIR"
-        hf_get dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA "$MODELS/lora-repo" > "$LOG_DIR/00_dl_lora.log" 2>&1 & dl_pids+=($!)
+        hf_get dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA "$MODELS/lora-repo" >> "$(logf 00_dl_lora.log)" 2>&1 & dl_pids+=($!)
     fi
 fi
 fail=0
@@ -161,14 +161,14 @@ EOF
 fi
 
 if [[ -n "$build_pid" ]]; then
-    wait "$build_pid" || { tail -30 "$LOG_DIR/00_build.log" >&2; die "build or --cpu-only tests failed"; }
+    wait "$build_pid" || { [[ "$DRY_RUN" == "1" ]] || tail -30 "$LOG_DIR/00_build.log" >&2; die "build or --cpu-only tests failed"; }
     log "build + extensa-test --cpu-only OK"
 fi
 if [[ "$DRY_RUN" != "1" ]]; then
-    run "$EXTENSA" inspect "$MODEL_DIR" > "$LOG_DIR/00_inspect.log" 2>&1 || die "extensa inspect failed"
+    run "$EXTENSA" inspect "$MODEL_DIR" >> "$(logf 00_inspect.log)" 2>&1 || die "extensa inspect failed"
 fi
 if [[ -n "$prompts_pid" ]]; then
-    wait "$prompts_pid" || { tail -30 "$LOG_DIR/00_prompts.log" >&2; die "prepare_prompts failed"; }
+    wait "$prompts_pid" || { [[ "$DRY_RUN" == "1" ]] || tail -30 "$LOG_DIR/00_prompts.log" >&2; die "prepare_prompts failed"; }
     log "prompts: $(wc -l < "$PROMPTS") rows"
 fi
 # Pure-Python self-tests of the later stages (seconds).
