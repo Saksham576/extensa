@@ -26,10 +26,10 @@ adapter and config, and are only reused when that digest matches.
 | Stage | Script | What it does | Fails fast on |
 |---|---|---|---|
 | 00 | `00_setup_pod.sh` | Installs deps, builds for the pod's arch and runs `extensa-test --cpu-only`. Downloads and SHA-verifies the model, IncoAI and the LoRA (also hashing `adapter_config.json` into dumps). Builds `prompts.jsonl` concurrently. | CUDA < 12.8, any SHA mismatch, build or test failure |
-| 01 | `01_generate_onpolicy.py`, once per teacher (via `run_all.sh`) | Starts N `extensa serve` instances (lora: `--lora`; base: none) **in load waves of `LOAD_WAVE_SIZE=2`**. Regenerates assistant turns 85% at T=0 and 15% at T=0.7. Coding/general turns are chained. **Agentic prompts are sampled as independent branches:** each branch keeps the authentic original prefix as unscored context, scores only its one regenerated turn, and never attaches an unrelated tool result. Rows get per-teacher ids (`<id>__lora`, `<id>__base`) and a shared `task_group_id`. | Template mismatch (exit 3). Total **or any kind** below 90% of target, for any reason (exit 4) unless `ALLOW_PARTIAL_GEN=1` |
-| 02 | `02_dump_hidden_parallel.sh` | Per teacher: parity gate with its own receipt. Then a token-balanced split, an exact disk check, N `dump-hidden` jobs started in load waves, and an index of every shard with the trainer's reader, plus `task_groups.json`. | Parity fail, not enough disk, a GPU dump failure, wrong or mixed provenance |
-| 03 | `03_train_ddp.sh` | One synthetic **32K BF16 + QAT memory preflight** on GPU 0. Then torchrun on N GPUs with `--allow-mixed-lora-base`, one receipt per teacher, a group-disjoint split, `--loss-chunk 256` and `--max-anchors 128/256`. Runs step-0 validation, BF16 to 82% of steps, then NVFP4 QAT. The IncoAI init competes for winner. | Preflight OOM, missing receipt, foreign adapter SHA, a rank exception (the whole job aborts, no hang) |
-| 04 | `04_eval_pod_ab.sh` | Paired A/B/B/A on GPU 0, IncoAI vs the winner. Targets: **LoRA v071 and base NVFP4**. Modes: **m0, m2 and fixed B=8** (`EXTENSA_ALL_VRAM_ADAPTIVE_V=2 EXTENSA_ALL_VRAM_TRIM_TAU=1e-30`). Temperatures: T=0.0 and T=0.7. Prompts: the 6-prompt suite. | Any run without DFlash2 speculation, unequal pairs, no gain on LoRA, a base regression over `BASE_TOL_PCT=2`%, or the init winning held-out |
+| 01 | `01_generate_onpolicy.py`, once per teacher (via `run_all.sh`) | Starts N `extensa serve` instances (lora: `--lora`; base: none) **in load waves of `LOAD_WAVE_SIZE=2`** (each wave gets its own startup timeout). Regenerates assistant turns 85% at T=0 and 15% at T=0.7. Coding/general turns are chained. **Agentic prompts are sampled as independent branches:** each branch keeps the authentic original prefix as unscored context, scores only its one regenerated turn, and never attaches an unrelated tool result. Rows get per-teacher ids (`<id>__lora`, `<id>__base`) and a shared `task_group_id`. | Template mismatch (exit 3). Total **or any kind** below 90% of target, for any reason (exit 4) unless `ALLOW_PARTIAL_GEN=1`; without it, a kind whose prompt pool runs dry below its minimum **fails fast** instead of reallocating its budget and failing at the end |
+| 02 | `02_dump_hidden_parallel.sh` | Per teacher: parity gate with its own receipt. Then a token-balanced split, an exact disk check, N `dump-hidden` jobs started in load waves (each attempt logs to a **fresh** file, so a retry's readiness wait never matches a stale log line), and an index of every shard with the trainer's reader, plus `task_groups.json`. | Parity fail, not enough disk, a GPU dump failure, wrong or mixed provenance |
+| 03 | `03_train_ddp.sh` | One synthetic **32K BF16 + QAT memory preflight** on GPU 0. Then torchrun on N GPUs with `--allow-mixed-lora-base`, one receipt per teacher, a group-disjoint split, `--loss-chunk 256` and `--max-anchors 128/256`. **Each sequence's loss is weighted so the realized gradient mix matches `LORA_FRAC` (70/30)** instead of drifting with per-teacher sequence counts/lengths; realized per-teacher token/sequence/weighted-loss shares are logged. Step counters advance only on real optimizer steps (skipped updates — no contributing sequences or non-finite grads — consume no step budget). Runs step-0 validation, BF16 to 82% of steps, then NVFP4 QAT. The IncoAI init competes for winner. | Preflight OOM, missing receipt, foreign adapter SHA, a rank exception (the whole job aborts, no hang) |
+| 04 | `04_eval_pod_ab.sh` | Paired A/B/B/A on GPU 0, IncoAI vs the winner. Targets: **LoRA v071 and base NVFP4**. Modes: **m0, m2 and fixed B=8** (`EXTENSA_ALL_VRAM_ADAPTIVE_V=2 EXTENSA_ALL_VRAM_TRIM_TAU=1e-30`). Temperatures: T=0.0 and T=0.7. Prompts: the 6-prompt suite. Aggregation covers **only the exact 72-cell expected manifest** (`expected_cells.tsv`, rebuilt every run); each cell's digest — binary, both drafters, adapter, config **and prompt-file content hash** — must match, so stale cells never count. | Any run without DFlash2 speculation, unequal pairs, LoRA gain below `MIN_LORA_GAIN_PCT=1.0`%, a base regression over `BASE_TOL_PCT=2`%, a stale/missing/unexpected cell, or the init winning held-out |
 
 `run_all.sh` chains the stages with timestamps and stops on the first failure. To resume, pass
 `--from-stage N`. Stage 01 resumes on its own (finished prompts are skipped); stage 02 redoes only parts
@@ -74,13 +74,16 @@ tmux new -s full 'bash tools/runpod_dflash2/run_all.sh --from-stage 1'
 
 Useful knobs:
 
-- `GEN_TIME_BUDGET_MIN=120 ALLOW_PARTIAL_GEN=1` caps generation by wall time and accepts a shortfall.
-- `LORA_FRAC=0.7` sets the LoRA share of scored tokens.
+- `GEN_TIME_BUDGET_MIN=120 ALLOW_PARTIAL_GEN=1` caps **total** generation wall time across both teachers
+  (one shared absolute deadline, not 120 min each) and accepts a shortfall.
+- `LORA_FRAC=0.7` sets the LoRA share of scored tokens **and** the trainer's target gradient mix
+  (`--lora-target-frac`).
 - `PARITY_TOKENS=250000` sets the parity-gate size.
 - `TRAIN_ARGS="--epochs 1.5"` passes extra flags to the trainer.
 - `MAX_ANCHORS` / `LOSS_CHUNK` set the memory knobs.
 - `PAIRS=2` sets the number of A/B quads per cell.
-- `BASE_TOL_PCT=2` sets the allowed base regression.
+- `BASE_TOL_PCT=2` sets the allowed base regression; `MIN_LORA_GAIN_PCT=1.0` sets the required LoRA-target
+  gain (a >0% noise-level edge does not ship).
 
 Electra's corpus lives in `/srv/datasets/dflash_corpus_30m/`. Its `agentic_30m.jsonl` is pre-tokenized and
 capped at 16K tokens, so it cannot be regenerated. This pipeline uses the message-format files in `inputs/`
@@ -102,5 +105,6 @@ manifests).
   - The trainer reports per-slot greedy accuracy, calibration, and simulated tok/round at fixed B=8, mode 0
     and mode 2, all under NVFP4 4/6 fake quantization.
   - The winner is the best held-out score; the IncoAI init is a candidate and wins ties.
-- **A/B (stage 04).** This is the real-runtime check, as in the stage table: ship only if B beats IncoAI on the
-  LoRA target and stays within 2% on base NVFP4.
+- **A/B (stage 04).** This is the real-runtime check, as in the stage table: ship only if B beats IncoAI on
+  the LoRA target by at least `MIN_LORA_GAIN_PCT` (default +1.0%) and stays within `BASE_TOL_PCT` (2%) on
+  base NVFP4, over exactly the expected 72 cells with matching recomputed digests and equal A/B sample counts.

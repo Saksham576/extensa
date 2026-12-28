@@ -150,6 +150,9 @@ EOF
         extra=()
         [[ "$teacher" == "${TEACHERS[0]}" && "$i" == "0" ]] && extra=(--dump-lm-head "$DUMP_DIR/lm_head.bf16")
         lf=$(logf "02_dump_${teacher}_gpu$i.log")
+        # Fresh log per attempt: wait_ready() greps this file for the readiness line, so a retried part
+        # must never see a stale "dump-hidden: engine ready" appended by a failed previous attempt.
+        [[ "$DRY_RUN" == "1" ]] || : > "$lf"
         (
             export CUDA_VISIBLE_DEVICES="$i"
             # Own cache root per process so concurrent dumps never share warm-profile files.

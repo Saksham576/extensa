@@ -147,6 +147,8 @@ extensa_digest() {
 
 # wait_ready LABEL TIMEOUT_S PATTERN PID:LOG...: block until each process logged PATTERN or exited.
 # Used to stagger weight loading (exited processes are judged later by their exit status).
+# CALLER CONTRACT: each attempt must log to a FRESH file (truncate/rotate before launch, as stage 02
+# does); an appended log lets a stale PATTERN line from a failed previous attempt release the wave early.
 wait_ready() {
     local label="$1" timeout="$2" pattern="$3"; shift 3
     local t0 pending pl pid lf

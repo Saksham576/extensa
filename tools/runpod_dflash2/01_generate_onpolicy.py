@@ -37,11 +37,15 @@ Safety rails: per request, the server's usage.prompt_tokens is compared with the
 (+ generation prompt); the run aborts if more than --max-template-mismatch of requests disagree
 (after 50 requests), since that would mean the training render is not what the model saw.
 Output is resumable (append-only per-GPU JSONL; finished prompts are skipped on restart; a torn last
-line is repaired), and generation stops at --target-assistant-tokens or --time-budget-min. The exit code is
-non-zero (4) whenever the total or any kind's scored tokens end below --min-target-frac of its target,
-whatever the cause (prompt exhaustion, deadline, worker errors), unless --allow-partial.
-Servers start in waves of --load-wave-size (each wave must be healthy before the next starts loading):
-every process holds ~18 GiB of private host arenas until its weights are on the GPU.
+line is repaired), and generation stops at --target-assistant-tokens, --time-budget-min or the absolute
+--deadline-epoch (run_all.sh shares ONE deadline across both teachers so the budget caps total time).
+The exit code is non-zero (4) whenever the total or any kind's scored tokens end below --min-target-frac
+of its target, whatever the cause (prompt exhaustion, deadline, worker errors), unless --allow-partial;
+without --allow-partial a mandatory kind whose pool runs dry below its minimum stops the run early
+(fail-fast) instead of reallocating its budget to other kinds only to fail at the end.
+Servers start in waves of --load-wave-size (each wave must be healthy before the next starts loading,
+with its own --server-start-timeout-s per wave): every process holds ~18 GiB of private host arenas
+until its weights are on the GPU.
 
 Run --dry-run to validate inputs and print the plan without starting servers or writing anything (no
 directory creation, no torn-line repair); --self-test runs the
@@ -519,16 +523,25 @@ def load_done(out_dir: Path, repair: bool = True, teacher: str | None = None) ->
 
 
 class Scheduler:
-    """Hands out prompts so each kind's kept assistant tokens track its share of the budget."""
+    """Hands out prompts so each kind's kept assistant tokens track its share of the budget.
+
+    Fail-fast: unless allow_partial is set, a mandatory kind whose pool is exhausted (nothing left in
+    flight either) below its --min-target-frac minimum stops the whole run immediately, instead of
+    reallocating its budget to the other kinds only to fail the exit gate at the end."""
 
     def __init__(self, prompts: dict[str, list[dict]], mix: dict[str, float], target: int, done_tok: Counter,
-                 deadline: float | None):
+                 deadline: float | None, *, min_frac: float = 0.9, allow_partial: bool = False):
         self.lock = threading.Lock()
         self.pools = {k: list(v) for k, v in prompts.items()}
         self.budget = {k: target * mix.get(k, 0.0) for k in KINDS}
+        self.want = dict(self.budget)  # original per-kind targets (budget is mutated by _rebalance)
         self.tok = Counter({k: done_tok.get(k, 0) for k in KINDS})
+        self.inflight: Counter = Counter()  # popped but not yet finished records, per kind
         self.target = target
         self.deadline = deadline
+        self.min_frac = min_frac
+        self.allow_partial = allow_partial
+        self.shortfall: str | None = None
         self.stop = False
 
     def _rebalance(self) -> None:
@@ -548,12 +561,28 @@ class Scheduler:
             if self.deadline is not None and time.time() >= self.deadline:
                 self.stop = True
                 return None
+            if not self.allow_partial:
+                for k in KINDS:
+                    want = self.want.get(k, 0.0)
+                    if (want > 0.0 and not self.pools.get(k) and self.inflight[k] <= 0
+                            and self.tok[k] < self.min_frac * want):
+                        self.stop = True
+                        self.shortfall = (f"{k} pool exhausted at {self.tok[k]} scored tokens, below the "
+                                          f"{self.min_frac:.0%} minimum of its {int(want)} target")
+                        return None
             self._rebalance()
             cands = [k for k in KINDS if self.pools.get(k) and self.tok[k] < self.budget[k]]
             if not cands:
                 return None
             k = min(cands, key=lambda x: self.tok[x] / max(1.0, self.budget[x]))
-            return self.pools[k].pop()
+            rec = self.pools[k].pop()
+            self.inflight[k] += 1
+            return rec
+
+    def record_done(self, kind: str) -> None:
+        """A popped record finished (kept rows written, or dropped); it is no longer in flight."""
+        with self.lock:
+            self.inflight[kind] -= 1
 
     def add(self, kind: str, n: int) -> None:
         with self.lock:
@@ -596,6 +625,7 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
                         errors.append(f"worker {wi}: {e}")
                     with sched.lock:
                         sched.pools[rec["kind"]].append(rec)  # give it back to a healthy worker
+                        sched.inflight[rec["kind"]] -= 1
                     return
                 with lock:
                     stats.update(st)
@@ -609,6 +639,7 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
                     if not rows:
                         attempted.write(f"{rec['id']}\n")
                         attempted.flush()
+                sched.record_done(rec["kind"])
                 n_req, n_mis = shared.requests, shared.template_mismatch
                 if n_req >= 50 and n_mis > args.max_template_mismatch * n_req:
                     with lock:
@@ -639,6 +670,10 @@ def run_workers(clients: list, enc, cfg: GenConfig, sched: Scheduler, out_dir: P
             print(f"[gen] {json.dumps(rep)}", flush=True)
             (out_dir / "gen_stats.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     attempted.close()
+    if sched.shortfall:
+        stats["quota_shortfall"] = sched.shortfall
+        print(f"[gen] FAIL-FAST: {sched.shortfall}; stopping early (exit gate would fail anyway)",
+              file=sys.stderr, flush=True)
     if errors:
         for e in errors:
             print(f"[gen] ERROR {e}", file=sys.stderr, flush=True)
@@ -686,8 +721,10 @@ def start_servers(args, gpus: list[str], popen: Callable = subprocess.Popen, pol
     log_dir.mkdir(parents=True, exist_ok=True)
     clients: list[ChatClient] = []
     wave = max(1, int(args.load_wave_size))
-    deadline = time.time() + args.server_start_timeout_s
     for w0 in range(0, len(gpus), wave):
+        # Per-wave startup timeout: each wave gets the full --server-start-timeout-s for its own load,
+        # not one shared deadline that later waves inherit already half-expired.
+        deadline = time.time() + args.server_start_timeout_s
         batch = []
         for i in range(w0, min(len(gpus), w0 + wave)):
             g, port = gpus[i], args.base_port + i
@@ -851,15 +888,32 @@ def self_test() -> int:
     tiny = GenConfig(ctx=40, max_seq_len=40, max_turn_tokens=64, min_turn_tokens=32)
     row4, st4 = regenerate(agentic, cl, enc, tiny)
     assert row4 is None and st4.get("dropped_ctx_full") == 1, st4
-    # Scheduler budgets + rebalancing + resume repair.
-    pools = {"coding": [{"id": 1, "kind": "coding"}, {"id": 4, "kind": "coding"}], "agentic": [], "general": [{"id": 2, "kind": "general"},
-                                                                                {"id": 3, "kind": "general"}]}
-    sch = Scheduler(pools, parse_mix(DEFAULT_MIX, KINDS), 100, Counter(), None)
-    got = [sch.next()["id"]]
+    # Scheduler budgets + rebalancing (only when partial results are allowed) + resume repair.
+    pools = {"coding": [{"id": 1, "kind": "coding"}, {"id": 4, "kind": "coding"}], "agentic": [],
+             "general": [{"id": 2, "kind": "general"}, {"id": 3, "kind": "general"}]}
+    sch = Scheduler(pools, parse_mix(DEFAULT_MIX, KINDS), 100, Counter(), None, allow_partial=True)
+    r1 = sch.next()
+    got = [r1["id"]]
+    sch.record_done(r1["kind"])
     sch.add("coding", 10)
-    got.append(sch.next()["id"])
+    r2 = sch.next()
+    got.append(r2["id"])
+    sch.record_done(r2["kind"])
     assert set(got) <= {1, 2, 3, 4} and sch.budget["agentic"] == 0.0 and abs(sum(sch.budget.values()) - 100) < 1e-6
     assert abs(sch.budget["general"] - 15.0) < 1e-6, sch.budget  # agentic's share went to coding, not general
+    # Quota fail-fast: an exhausted mandatory kind below its minimum stops the run early instead of
+    # reallocating its budget and failing the exit gate at the end; in-flight records defer the stop.
+    mix_ag = parse_mix("coding=0.0,agentic=1.0,general=0.0", KINDS)
+    sch_ff = Scheduler({"coding": [], "agentic": [{"id": 5, "kind": "agentic"}], "general": []},
+                       mix_ag, 100, Counter(), None)
+    rec = sch_ff.next()
+    assert rec["id"] == 5 and sch_ff.inflight["agentic"] == 1
+    assert sch_ff.next() is None and not sch_ff.stop, "in-flight record must defer the fail-fast stop"
+    sch_ff.record_done("agentic")  # finished with too few tokens
+    assert sch_ff.next() is None and sch_ff.stop and "agentic" in (sch_ff.shortfall or ""), sch_ff.shortfall
+    sch_ap = Scheduler({"coding": [{"id": 1, "kind": "coding"}], "agentic": [], "general": []},
+                       parse_mix(DEFAULT_MIX, KINDS), 100, Counter(), None, allow_partial=True)
+    assert sch_ap.next()["id"] == 1 and not sch_ap.stop, "--allow-partial rebalances instead of stopping"
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "onpolicy_w0.jsonl"
         p.write_bytes(b'{"id":1,"kind":"coding","n_scored":3,"n_tokens":9}\n{"id":2,"kin')
@@ -962,8 +1016,9 @@ def self_test() -> int:
         assert snap[18084] == {18080, 18081, 18082, 18083}, snap
         assert "--lora" not in server_cmd(argparse.Namespace(**{**vars(ns), "teacher": "base"}), "0", 1)
     print("PASS: 01_generate_onpolicy self-test (splice/diverge/length stops, tool-id binding, late-start unscored "
-          "prefix, determinism, template-mismatch guard, ctx guard, scheduler rebalance, resume repair, agentic "
-          "branch sampling, teacher sample ids, per-kind exit gate, non-mutating dry-run load, staggered load waves)")
+          "prefix, determinism, template-mismatch guard, ctx guard, scheduler rebalance + quota fail-fast, "
+          "resume repair, agentic branch sampling, teacher sample ids, per-kind exit gate, non-mutating dry-run "
+          "load, staggered load waves with per-wave timeout)")
     return 0
 
 
@@ -1005,6 +1060,10 @@ def main() -> int:
     ap.add_argument("--max-template-mismatch", type=float, default=0.02,
                     help="Abort when more than this fraction of requests' prompt_tokens differ from the reference render")
     ap.add_argument("--time-budget-min", type=float, default=0.0, help="Stop dispatching new prompts after N minutes")
+    ap.add_argument("--deadline-epoch", type=float, default=0.0,
+                    help="Absolute unix timestamp after which no new prompts are dispatched (earlier of this and "
+                         "--time-budget-min wins; run_all.sh passes ONE shared deadline to both teachers so the "
+                         "budget caps total generation time, not per-teacher time)")
     ap.add_argument("--request-timeout-s", type=float, default=1800.0)
     ap.add_argument("--server-start-timeout-s", type=float, default=1800.0)
     ap.add_argument("--report-every-s", type=float, default=60.0)
@@ -1059,8 +1118,14 @@ def main() -> int:
             clients.append(ChatClient(host or "127.0.0.1", int(port), args.request_timeout_s))
     else:
         clients = start_servers(args, gpu_ids(args.gpus))
-    deadline = time.time() + args.time_budget_min * 60 if args.time_budget_min > 0 else None
-    sched = Scheduler(pools, mix, args.target_assistant_tokens, done_tok, deadline)
+    bounds = []
+    if args.time_budget_min > 0:
+        bounds.append(time.time() + args.time_budget_min * 60)
+    if args.deadline_epoch > 0:
+        bounds.append(args.deadline_epoch)
+    deadline = min(bounds) if bounds else None
+    sched = Scheduler(pools, mix, args.target_assistant_tokens, done_tok, deadline,
+                      min_frac=args.min_target_frac, allow_partial=args.allow_partial)
     t0 = time.time()
     try:
         stats = run_workers(clients, enc, cfg, sched, args.out_dir, args, t0, done_tok)
@@ -1079,7 +1144,9 @@ def main() -> int:
         return 1
     short = target_shortfalls(tot, mix, args.target_assistant_tokens, args.min_target_frac)
     if short:
-        why = "worker errors" if stats.get("errors") else ("deadline" if deadline is not None else "prompt exhaustion")
+        why = ("worker errors" if stats.get("errors")
+               else "quota fail-fast" if stats.get("quota_shortfall")
+               else "deadline" if deadline is not None else "prompt exhaustion")
         print(f"[gen] BELOW TARGET ({why}): {'; '.join(short)}", file=sys.stderr)
         if args.allow_partial:
             print("[gen] --allow-partial: exiting 0 anyway", file=sys.stderr)

@@ -21,6 +21,13 @@ Loss (whole-anchor chunked, anchors_per_chunk = loss_chunk // 7 = 73 for B=8):
   ] + lambda_eal(step) * L_EAL_WTV(p_{0.7}, q_{0.7}, q_{1.0})
   + decoupled proximal anchor decay on transformer matrices only (in torch.no_grad()).
 
+Mixed-teacher runs (--allow-mixed-lora-base) weight each sequence's loss by its teacher's target share
+(--lora-target-frac, default 0.70 LoRA / 0.30 base) normalized by the per-teacher train-split sequence
+count (mean weight 1), so the realized gradient mix matches the target ratio instead of drifting with
+per-teacher counts and mean lengths; realized per-teacher token/sequence/weighted-loss shares are logged
+and stored in manifest.json. Optimizer/QAT step counters advance only when an optimizer step was actually
+taken (skipped updates — zero contributing sequences or non-finite gradients — consume no step budget).
+
 Usage:
   python3 tools/train_dflash2_local.py \\
       --shards-dir /path/to/dflash2-v05-cache \\
@@ -1116,6 +1123,7 @@ def build_torch_components():
         pred_sample_prob: float = 0.25,
         bf16_amp: bool = True,
         torch_gen: "torch.Generator | None" = None,
+        loss_weight: float = 1.0,
     ) -> dict[str, float]:
         B = draft.cfg.block_size
         S_slots = B - 1
@@ -1291,7 +1299,9 @@ def build_torch_components():
             token_loss = (wt * (0.35 * kl_07 + 0.15 * kl_10 + 0.15 * ce + sel_weight * sel_kl)).sum() / den
             eal_loss = eal_wtv_per_anchor.sum() / eal_den
             chunk_loss = token_loss + (float(eal_weight) * eal_loss if eal_weight > 0.0 else 0.0)
-            chunk_loss.backward()
+            # loss_weight scales this sequence's whole gradient contribution (mixed-teacher 70/30
+            # weighting); the reported stats stay unweighted so per-teacher shares can be computed.
+            (chunk_loss * loss_weight).backward()
 
             with torch.no_grad():
                 stats["rows"] += float(ci.numel())
@@ -1497,6 +1507,35 @@ def split_train_val(entries: list[SeqIndexEntry], val_frac: float, val_max_seqs:
     train = [e for e in entries if e.num_scored >= 2 and e.seq_id not in val_ids
              and not is_val_sequence(gid(e), val_frac)]
     return train, val
+
+
+def mixed_teacher_loss_weights(counts: dict[str, int], lora_target_frac: float) -> dict[str, float]:
+    """Per-SEQUENCE loss weight for each teacher in --allow-mixed-lora-base mode.
+
+    Plain sequence-level averaging lets a teacher dominate the gradient whenever its sequences are more
+    numerous or longer on average. Weighting each sequence by target_share / teacher_sequence_count
+    (renormalized so the mean weight over all train sequences is 1, keeping the overall loss scale and
+    the LR schedule semantics unchanged) makes the realized gradient contribution match the target ratio
+    (default 70% LoRA / 30% base) regardless of count or length skew between the teachers.
+
+    counts: train-split sequence count per teacher. Returns teacher -> per-sequence loss weight."""
+    if not 0.0 <= lora_target_frac <= 1.0:
+        raise ValueError(f"--lora-target-frac must be in [0, 1], got {lora_target_frac}")
+    targets = {"lora": lora_target_frac, "base": 1.0 - lora_target_frac}
+    total = sum(counts.values())
+    if total <= 0:
+        raise ValueError("no train sequences to weight")
+    weights: dict[str, float] = {}
+    for t, n in counts.items():
+        if t not in targets:
+            raise ValueError(f"unknown teacher {t!r} in the mixed dump (expected lora/base)")
+        if n <= 0:
+            if targets[t] > 0.0:
+                raise ValueError(f"teacher {t!r} has target share {targets[t]:.0%} but 0 train sequences "
+                                 "(the group-disjoint held-out split removed all of them)")
+            continue
+        weights[t] = targets[t] * total / n
+    return weights
 
 
 def collect_shard_provenance(shard_dirs: list[Path], *, expect_lora_sha256: str | None, allow_no_lora: bool,
@@ -2080,16 +2119,31 @@ def train_main(args: argparse.Namespace) -> int:
         tg_train = {task_groups[e.seq_id] for e in train_entries}
         if tg_val & tg_train:
             raise AssertionError(f"{len(tg_val & tg_train)} task groups in both train and val (split leak)")
-    teacher_of = {}
+    # Mixed-teacher (--allow-mixed-lora-base) loss weighting: map every shard file to its teacher, then
+    # weight each train sequence so the realized gradient share matches --lora-target-frac (70/30 by
+    # default) instead of drifting with the per-teacher sequence counts and mean sequence lengths.
+    shard_teacher: dict[Path, str] = {}
     for row in provenance["dirs"]:
-        teacher_of[row["dir"]] = row["teacher"]
+        for sp in list_shard_files(Path(row["dir"])):
+            shard_teacher[sp] = row["teacher"]
+    teacher_by_seq = {e.seq_id: shard_teacher[index.shards[e.shard].path] for e in index.entries}
+    teacher_weights: dict[str, float] = {}
+    if args.allow_mixed_lora_base:
+        counts: dict[str, int] = {}
+        for e in train_entries:
+            t = teacher_by_seq[e.seq_id]
+            counts[t] = counts.get(t, 0) + 1
+        teacher_weights = mixed_teacher_loss_weights(counts, args.lora_target_frac)
+        log(f"mixed-teacher loss weights (target LoRA share {args.lora_target_frac:.0%}, train counts "
+            f"{counts}): " + json.dumps({t: round(w, 4) for t, w in sorted(teacher_weights.items())}))
     if args.dry_run:
         # Validation only: provenance, receipts, index and split are checked; nothing is loaded or written.
         if ctx.is_main:
             plan = {"world": ctx.world, "train_sequences": len(train_entries), "val_sequences": len(val_entries),
                     "steps_per_epoch": steps_per_epoch, "total_steps": total_steps, "qat_start_step": qat_start_step,
                     "teachers": provenance["teachers"], "mixed_lora_base": provenance["mixed_lora_base"],
-                    "task_groups": task_groups is not None, "parity_receipts": provenance["parity"]}
+                    "task_groups": task_groups is not None, "parity_receipts": provenance["parity"],
+                    "lora_target_frac": args.lora_target_frac, "teacher_loss_weights": teacher_weights}
             print(f"[dflash2-local] DRY-RUN OK {json.dumps(plan)}", flush=True)
         if ctx.enabled:
             dist.destroy_process_group()
@@ -2133,6 +2187,11 @@ def train_main(args: argparse.Namespace) -> int:
     val_history: list[dict[str, Any]] = []
     val_named: dict[str, dict[str, Any]] = {}
     stop_sig = [0]
+    # Realized per-teacher mix counters (filled during training when teacher_weights is non-empty).
+    mix_seqs: dict[str, int] = {}
+    mix_tokens: dict[str, int] = {}
+    mix_wloss: dict[str, float] = {}
+    mix_shares: dict[str, Any] = {}
 
     def _on_signal(signum, _frame):
         stop_sig[0] = int(signum)
@@ -2151,6 +2210,7 @@ def train_main(args: argparse.Namespace) -> int:
         "anchors_per_chunk": anchors_per_chunk_for(args.loss_chunk, cfg.block_size),
         "max_anchors": args.max_anchors, "chain_anchor_frac": args.chain_anchor_frac,
         "pred_sample_prob": args.pred_sample_prob, "bf16_amp": not args.no_bf16_amp, "seed": args.seed,
+        "lora_target_frac": args.lora_target_frac, "teacher_loss_weights": teacher_weights,
     }
     log(f"device={device} world={ctx.world} run={json.dumps(run_cfg)}")
 
@@ -2190,6 +2250,7 @@ def train_main(args: argparse.Namespace) -> int:
             "base_model": str(args.base_model), "init_drafter": str(args.init_drafter),
             "provenance": provenance, "run": run_cfg, "optimizer_steps": global_step, "qat_steps": qat_steps,
             "qat_active": qat_active, "interrupted": interrupted, "checkpoints": sorted(set(exported)),
+            "teacher_mix_realized": mix_shares,
         }
         tmp_p = args.out_dir / f".manifest.json.tmp.{os.getpid()}"
         tmp_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -2210,7 +2271,10 @@ def train_main(args: argparse.Namespace) -> int:
         vals = vec.tolist()
         return dict(zip(keys, vals[:-2])), int(round(vals[-2])), int(round(vals[-1]))
 
-    def do_optimizer_step(n_contrib: int) -> tuple[float, float]:
+    def do_optimizer_step(n_contrib: int) -> tuple[float, float, bool]:
+        """One optimizer update. Returns (lr, grad_norm, stepped); stepped=False when the update was
+        skipped (non-finite gradients). Gradients are all-reduced across ranks before this runs, so
+        every rank computes the same norm and makes the same skip/step decision."""
         lr_now = lr_at_step(global_step, total_steps=total_steps, warmup_steps=warmup_steps,
                             qat_start_step=qat_start_step, lr=args.lr, qat_lr_start=args.qat_lr_start,
                             qat_lr_end=args.qat_lr_end)
@@ -2220,11 +2284,15 @@ def train_main(args: argparse.Namespace) -> int:
             if p.grad is not None:
                 p.grad.div_(float(n_contrib))
         grad_norm = float(nn.utils.clip_grad_norm_(params, args.grad_clip).item())
+        if not math.isfinite(grad_norm):
+            # Non-finite gradients would poison the AdamW state; skip the update entirely.
+            opt.zero_grad(set_to_none=True)
+            return 0.0, grad_norm, False
         opt.step()
         comp["apply_proximal_anchor_decay"](model, init_params, lr_now, args.anchor_pull)
         opt.zero_grad(set_to_none=True)
         ema.update(model)
-        return lr_now, grad_norm
+        return lr_now, grad_norm, True
 
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2239,6 +2307,9 @@ def train_main(args: argparse.Namespace) -> int:
         while not done:
             sampler.set_epoch(epoch)
             order = list(sampler)[: steps_per_epoch * accum]
+            # Per-position teacher + loss weight (mixed mode); futures[j] always reads order[j].
+            order_teacher = [teacher_by_seq[train_entries[i].seq_id] for i in order]
+            order_weight = [teacher_weights.get(t, 1.0) for t in order_teacher]
             futures = [pool.submit(read_indexed_sequence, index, train_entries[i]) for i in order[: args.prefetch * 2]]
             nxt = len(futures)
             for local_step in range(steps_per_epoch):
@@ -2266,46 +2337,89 @@ def train_main(args: argparse.Namespace) -> int:
                     gen = torch.Generator(device=device)
                     gen.manual_seed(int(rng.integers(0, 2**62)))
                     eal_w = anneal_eal_weight(global_step, total_steps, args.eal_weight, args.eal_warmup_frac)
+                    w_seq = order_weight[local_step * accum + m]
                     st = sequence_step_backward(
                         model, seq, embed_w, lm_head_w, device, args.max_anchors, args.slot_gamma,
                         args.selector_weight, args.loss_chunk, 1.0, rng, eal_weight=eal_w,
                         chain_anchor_frac=args.chain_anchor_frac, pred_sample_prob=args.pred_sample_prob,
-                        bf16_amp=not args.no_bf16_amp, torch_gen=gen,
+                        bf16_amp=not args.no_bf16_amp, torch_gen=gen, loss_weight=w_seq,
                     )
                     if st["rows"] > 0:
                         contrib += 1
                         merge_accum_stats(acc, st)
+                        if teacher_weights:
+                            tchr = order_teacher[local_step * accum + m]
+                            mix_seqs[tchr] = mix_seqs.get(tchr, 0) + 1
+                            mix_tokens[tchr] = mix_tokens.get(tchr, 0) + int(seq.num_scored)
+                            mix_wloss[tchr] = mix_wloss.get(tchr, 0.0) + float(st["loss"]) * w_seq
                 acc_g, n_contrib, n_stop = all_reduce_step(acc, contrib, stop_sig[0])
+                stepped = False
                 if n_contrib > 0:
-                    lr_now, grad_norm = do_optimizer_step(n_contrib)
+                    lr_now, grad_norm, stepped = do_optimizer_step(n_contrib)
+                    if not stepped:
+                        log(f"step {global_step}: non-finite gradient norm ({grad_norm}); update skipped")
                 else:
                     opt.zero_grad(set_to_none=True)
                     lr_now, grad_norm = 0.0, 0.0
                     log(f"step {global_step}: no sequence produced loss rows on any rank; skipped update")
-                global_step += 1
-                if qat_active:
-                    qat_steps += 1
-                if ctx.is_main and (global_step % args.log_every == 0 or global_step == total_steps):
-                    w_den = max(1e-6, acc_g["w"])
-                    a_den = max(1.0, acc_g["anchors"])
-                    rec = {"step": global_step, "epoch": round(global_step / steps_per_epoch, 4), "qat": int(qat_active),
-                           "lr": lr_now, "grad_norm": grad_norm, "seqs": n_contrib, "rows": int(acc_g["rows"]),
-                           "kl_07": acc_g["kl_07"] / w_den, "kl_10": acc_g["kl_10"] / w_den, "ce": acc_g["ce"] / w_den,
-                           "sel_kl": acc_g["sel_kl"] / w_den, "eal_wtv": acc_g["eal_wtv"] / a_den,
-                           "eal_greedy": acc_g["eal_greedy"] / a_den, "sec": round(time.time() - step_t0, 2)}
-                    step_t0 = time.time()
-                    with metrics_path.open("a", encoding="utf-8") as mf:
-                        mf.write(json.dumps(rec) + "\n")
-                    print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+                if stepped:
+                    # Step counters advance ONLY on a real optimizer step: a skipped update (zero
+                    # contributing sequences or non-finite grads) must not consume step budget, the LR
+                    # schedule or the planned QAT steps.
+                    global_step += 1
+                    if qat_active:
+                        qat_steps += 1
+                    if ctx.is_main and (global_step % args.log_every == 0 or global_step == total_steps):
+                        w_den = max(1e-6, acc_g["w"])
+                        a_den = max(1.0, acc_g["anchors"])
+                        rec = {"step": global_step, "epoch": round(global_step / steps_per_epoch, 4), "qat": int(qat_active),
+                               "lr": lr_now, "grad_norm": grad_norm, "seqs": n_contrib, "rows": int(acc_g["rows"]),
+                               "kl_07": acc_g["kl_07"] / w_den, "kl_10": acc_g["kl_10"] / w_den, "ce": acc_g["ce"] / w_den,
+                               "sel_kl": acc_g["sel_kl"] / w_den, "eal_wtv": acc_g["eal_wtv"] / a_den,
+                               "eal_greedy": acc_g["eal_greedy"] / a_den, "sec": round(time.time() - step_t0, 2)}
+                        step_t0 = time.time()
+                        with metrics_path.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(rec) + "\n")
+                        print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
                 if n_stop:
                     raise KeyboardInterrupt
-                if args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
+                if stepped and args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
                     save(ema.export_state_dict_bf16(), "ckpt-latest", {"reason": "periodic_ema"})
-                if val_every and global_step % val_every == 0 and global_step < total_steps:
+                if stepped and val_every and global_step % val_every == 0 and global_step < total_steps:
                     val_history.append(validate(f"ema@{global_step}", ema.shadow))
             epoch += 1
             if global_step >= total_steps or epoch >= math.ceil(args.epochs) + 1:
                 done = True
+
+        if teacher_weights:
+            # Realized per-teacher token / sequence / weighted-loss shares (all-reduced so the logged
+            # picture is global, not rank-0's slice). Every rank reaches this point together on the
+            # clean path; the interrupt path raises inside the loop and skips it on all ranks alike.
+            if ctx.enabled:
+                keys = sorted(teacher_weights)
+                vec = torch.tensor([float(mix_seqs.get(t, 0)) for t in keys]
+                                   + [float(mix_tokens.get(t, 0)) for t in keys]
+                                   + [mix_wloss.get(t, 0.0) for t in keys],
+                                   dtype=torch.float64, device=device)
+                dist.all_reduce(vec)
+                vals = vec.tolist()
+                k = len(keys)
+                for i, t in enumerate(keys):
+                    mix_seqs[t] = int(round(vals[i]))
+                    mix_tokens[t] = int(round(vals[k + i]))
+                    mix_wloss[t] = vals[2 * k + i]
+            tot_seq = max(1, sum(mix_seqs.values()))
+            tot_tok = max(1, sum(mix_tokens.values()))
+            tot_wl = max(1e-12, sum(mix_wloss.values()))
+            mix_shares.update({t: {"seqs": mix_seqs.get(t, 0),
+                                   "seq_share": round(mix_seqs.get(t, 0) / tot_seq, 4),
+                                   "scored_tokens": mix_tokens.get(t, 0),
+                                   "token_share": round(mix_tokens.get(t, 0) / tot_tok, 4),
+                                   "weighted_loss": round(mix_wloss.get(t, 0.0), 6),
+                                   "weighted_loss_share": round(mix_wloss.get(t, 0.0) / tot_wl, 4)}
+                               for t in sorted(teacher_weights)})
+            log(f"mixed-teacher realized shares (target LoRA {args.lora_target_frac:.0%}): "
+                f"{json.dumps(mix_shares)}")
 
         if global_step == 0:
             raise RuntimeError("training made zero optimizer updates; refusing to export unchanged weights")
@@ -2520,6 +2634,26 @@ def self_test() -> int:
         va = np.arange(10, 400, dtype=np.int64)
         ch = sample_anchors(va, 64, rng, block_size=8, chain_frac=0.5)
         assert ch.size == 64 and np.all(np.diff(ch) > 0)
+
+        # 4b. Mixed-teacher loss weighting: the realized gradient share matches the target ratio even
+        # when the per-teacher sequence counts are skewed, and the mean weight stays 1.
+        w7030 = mixed_teacher_loss_weights({"lora": 70, "base": 30}, 0.7)
+        assert abs(w7030["lora"] - 1.0) < 1e-12 and abs(w7030["base"] - 1.0) < 1e-12, w7030
+        w_skew = mixed_teacher_loss_weights({"lora": 90, "base": 10}, 0.7)
+        tot_w = 90 * w_skew["lora"] + 10 * w_skew["base"]
+        assert abs(tot_w / 100 - 1.0) < 1e-12, "mean weight over all sequences must stay 1"
+        assert abs(90 * w_skew["lora"] / tot_w - 0.7) < 1e-12, "realized LoRA share must be exactly 70%"
+        assert w_skew["base"] > w_skew["lora"], "the rarer teacher must be weighted UP to hit its 30% share"
+        for bad_counts, bad_frac, needle in (
+            ({"lora": 10, "base": 0}, 0.7, "0 train sequences"),
+            ({"lora": 5, "base": 5}, 1.5, "lora-target-frac"),
+            ({"lora": 0, "base": 0}, 0.7, "no train sequences"),
+        ):
+            try:
+                mixed_teacher_loss_weights(bad_counts, bad_frac)
+                raise AssertionError(f"weighting guard should fail: {needle}")
+            except ValueError as e:
+                assert needle in str(e), str(e)
 
         # 5. Full PyTorch STE + DFlash2 model + WTV/EAL + param groups + 81-tensor export check (when torch is installed)
         try:
@@ -2897,6 +3031,19 @@ def smoke_test(world: int) -> int:
         msum = json.loads((root / "out_mix" / "val_summary.json").read_text())
         mman = json.loads((root / "out_mix" / "manifest.json").read_text())
         assert mman["provenance"]["mixed_lora_base"] and len(mman["provenance"]["parity"]) == 2, mman["provenance"]
+        # 70/30 teacher weighting: per-teacher loss weights in the run config + realized shares logged.
+        tw = mman["run"]["teacher_loss_weights"]
+        assert set(tw) == {"lora", "base"} and mman["run"]["lora_target_frac"] == 0.7, mman["run"]
+        mix_real = mman["teacher_mix_realized"]
+        assert set(mix_real) == {"lora", "base"}, mix_real
+        assert all(v["seqs"] > 0 and v["scored_tokens"] > 0 for v in mix_real.values()), mix_real
+        wl = {t: mix_real[t]["weighted_loss"] for t in mix_real}
+        lora_wl_share = wl["lora"] / (wl["lora"] + wl["base"])
+        raw_seq_share = mix_real["lora"]["seqs"] / sum(v["seqs"] for v in mix_real.values())
+        # The fixture's two teachers have equal train counts (raw share 0.5); the loss weighting must
+        # pull the realized weighted-loss share to the 70/30 target, not leave it at the count ratio.
+        assert abs(lora_wl_share - 0.7) < 0.15, (lora_wl_share, mix_real)
+        assert abs(lora_wl_share - 0.7) < abs(raw_seq_share - 0.7), (lora_wl_share, raw_seq_share)
         try:
             main([a for a in mix_argv if a != "--allow-mixed-lora-base"] + ["--out-dir", str(root / "out_mix2")])
             raise AssertionError("mixed dumps without --allow-mixed-lora-base must be refused")
@@ -2956,7 +3103,8 @@ def smoke_test(world: int) -> int:
                 assert not (root / "out_fail" / "val_summary.json").exists()
                 print(f"[smoke] injected rank-1 failure aborted the job in {time.time() - t_f:.0f}s (no hang)")
     print("PASS: train_dflash2_local --smoke-test (guards, index/split, simulators, LR schedule, dry-run + "
-          "preflight write nothing, rank-failure abort, mixed LoRA/base guard + receipts + group-disjoint split + mixed run, "
+          "preflight write nothing, rank-failure abort, mixed LoRA/base guard + receipts + group-disjoint split + mixed run "
+          "with 70/30 teacher loss weighting + realized shares, "
           f"train+QAT+val+export{', multi-process equivalence' if world > 1 else ''})")
     return 0
 
@@ -3005,6 +3153,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-mixed-lora-base", action="store_true",
                     help="Admit exactly {--expect-lora-sha256 adapter, base/null} dumps (both required, each with its "
                          "own parity receipt and task_groups.json for a group-disjoint split)")
+    ap.add_argument("--lora-target-frac", type=float, default=0.70,
+                    help="Target LoRA share of the gradient in --allow-mixed-lora-base mode (default 0.70 = "
+                         "70/30 LoRA/base). Each sequence's loss is weighted by target-share/teacher-count "
+                         "(mean weight 1) so the realized gradient mix matches this ratio instead of "
+                         "drifting with per-teacher sequence counts and lengths")
     ap.add_argument("--preflight-32k", action="store_true",
                     help="One synthetic BF16 + NVFP4-QAT step at --preflight-seq-len, report peak memory, exit")
     ap.add_argument("--preflight-seq-len", type=int, default=32768)
@@ -3046,6 +3199,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("missing required arguments: " + ", ".join(missing))
     if not 0.0 <= args.qat_frac < 1.0:
         ap.error("--qat-frac must be in [0, 1)")
+    if not 0.0 <= args.lora_target_frac <= 1.0:
+        ap.error("--lora-target-frac must be in [0, 1]")
     if args.prefetch < 1 or args.global_batch < 1:
         ap.error("--prefetch and --global-batch must be >= 1")
     try:

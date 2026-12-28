@@ -4,7 +4,9 @@
 # NVFP4 QAT for the last 18% (validating before and after) and writes val_summary.json; the IncoAI init
 # competes in the winner selection, so a worse checkpoint is never crowned.
 # Teachers: with both lora and base dumps (default 70/30) it runs --allow-mixed-lora-base, which admits
-# exactly {v071 SHA, null}, needs one passing parity receipt per teacher, and splits held-out by task group.
+# exactly {v071 SHA, null}, needs one passing parity receipt per teacher, splits held-out by task group,
+# and weights each sequence's loss (--lora-target-frac = LORA_FRAC) so the realized gradient mix matches
+# the 70/30 target instead of drifting with per-teacher sequence counts and lengths.
 # 32K memory: --loss-chunk 256 and --max-anchors 128 (pilot) / 256 (full) are pinned, and a one-step synthetic
 # 32K BF16 + QAT preflight on GPU 0 runs first so an OOM shows up in seconds.
 # Extra trainer flags: TRAIN_ARGS="--epochs 1.5" bash 03_train_ddp.sh
@@ -33,7 +35,7 @@ for t in "${TEACHERS[@]}"; do
 done
 teacher_args=(--expect-kv-mode "$KV_MODE" --require-parity-receipt "${receipt_args[@]}")
 case "${TEACHERS[*]}" in
-    "lora base") teacher_args+=(--allow-mixed-lora-base --expect-lora-sha256 "$LORA_SHA256") ;;
+    "lora base") teacher_args+=(--allow-mixed-lora-base --expect-lora-sha256 "$LORA_SHA256" --lora-target-frac "$LORA_FRAC") ;;
     "lora") teacher_args+=(--expect-lora-sha256 "$LORA_SHA256") ;;
     "base") teacher_args+=(--allow-no-lora) ;;
 esac
