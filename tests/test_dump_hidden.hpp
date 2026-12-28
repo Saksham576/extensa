@@ -6,9 +6,11 @@
 //   3. Multi-chunking, <96-token tail handling, tap overlap & scored-row index mapping (Trap 2).
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/sha256.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/hidden_dump.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -21,6 +23,29 @@ namespace extensa::tests {
 inline void test_dump_hidden_cpu() {
     namespace fs = std::filesystem;
     using namespace extensa::models::qwen4_moe;
+
+    // 00. Manifest provenance hash (FIPS 180-4 vectors, incl. a multi-block message and a file round-trip).
+    {
+        EXTENSA_ASSERT(core::sha256_hex("", 0u) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        EXTENSA_ASSERT(core::sha256_hex("abc", 3u) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        const std::string two_block = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        EXTENSA_ASSERT(core::sha256_hex(two_block.data(), two_block.size()) ==
+                       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        const std::string million_a(1000000u, 'a');
+        const fs::path tmp = fs::temp_directory_path() / ("extensa_sha256_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+        {
+            std::FILE* f = std::fopen(tmp.string().c_str(), "wb");
+            EXTENSA_ASSERT(f != nullptr);
+            EXTENSA_ASSERT(std::fwrite(million_a.data(), 1u, million_a.size(), f) == million_a.size());
+            std::fclose(f);
+        }
+        std::string hex, herr;
+        EXTENSA_ASSERT(core::sha256_file(tmp.string(), hex, herr));
+        EXTENSA_ASSERT(hex == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        std::error_code rec;
+        fs::remove(tmp, rec);
+        EXTENSA_ASSERT(!core::sha256_file(tmp.string(), hex, herr));
+    }
 
     // 0. Parity reference defaults to forward_chunk(B=8), the deterministic stream8 MoE width.
     {

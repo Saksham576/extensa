@@ -21,7 +21,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 
 | Path | Owns |
 |---|---|
-| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
+| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `dump-hidden`, `serve`, `setup`, `--help`, `--version` |
 | `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
 | `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
@@ -58,6 +58,9 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_kernels_{phase,graph}.cpp` & `test_qwen4_phases_{vision_lora,decode,prefill,track}.cpp` (GPU parity), `test_prefill_qsa.cu` |
 | `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate) |
+| `tools/train_dflash2_local.py`, `tools/verify_dump_hidden_parity.py` | DFlash2 drafter trainer (torchrun DDP, BF16 then NVFP4 QAT, held-out tok/round simulation) and the Step-0 `dump-hidden` parity gate |
+| `tools/runpod_dflash2/` | Turnkey multi-GPU RunPod retrain pipeline: stages `00`–`04` plus `run_all.sh`; runbook in its `README.md` |
+| `tools/dflash_corpus/`, `tools/lora_v05/schemas.py` | Agentic corpus builder and reference chat encoder loader, reused by the RunPod prompt preparation |
 | `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool/env self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
 | `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads) |
 | `docs/` | `STABILITY.md`, `WINDOWS.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |

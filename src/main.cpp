@@ -7,6 +7,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
+#include "extensa/core/sha256.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/http_server.hpp"
@@ -175,7 +176,7 @@ void print_usage() {
         "  extensa dump-hidden <model_dir> (--input PATH | --prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --output DIR\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--shard-tokens N]\n"
         "                      [--layers 19,23,27,31,35] [--tap-dtype fp8|bf16] [--fp8-tc 0|1] [--parity-decode [--parity-chunk 1..8]]\n"
-        "                      [--dump-lm-head FILE.bf16]\n"
+        "                      [--max-seq-len N] [--dump-lm-head FILE.bf16]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
@@ -278,7 +279,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
         "--model", "--input", "--tokens-jsonl", "--output", "--out-dir", "--shard-tokens", "--layers", "--tap-dtype",
-        "--fp8-tc", "--parity-chunk", "--dump-lm-head",
+        "--fp8-tc", "--parity-chunk", "--max-seq-len", "--dump-lm-head",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -1309,7 +1310,9 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
                           bool parity_decode,
                           uint32_t parity_chunk,
                           uint32_t ctx_tokens,
+                          uint32_t max_seq_len_cap,
                           bool q4_kv,
+                          bool kv_mode_explicit,
                           bool direct_ple,
                           uint64_t vram_headroom_mib,
                           uint32_t ple_cache_mb,
@@ -1367,6 +1370,28 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "error: longest input sequence (%u tokens) exceeds --ctx %u\n", max_seq_len, ctx_tokens);
         return 2;
     }
+    const uint32_t eff_max_seq_len = (max_seq_len_cap > 0u) ? max_seq_len_cap : ctx_tokens;
+    if (eff_max_seq_len > ctx_tokens) {
+        std::fprintf(stderr, "error: --max-seq-len %u exceeds --ctx %u\n", eff_max_seq_len, ctx_tokens);
+        return 2;
+    }
+    if (max_seq_len > eff_max_seq_len) {
+        std::fprintf(stderr, "error: longest input sequence (%u tokens) exceeds --max-seq-len %u (no silent truncation)\n",
+                     max_seq_len, eff_max_seq_len);
+        return 2;
+    }
+
+    // Provenance: hash the LoRA adapter before loading so the manifest proves which adapter produced the taps.
+    std::string lora_sha256;
+    std::string lora_path;
+    if (!lora_dir.empty()) {
+        lora_path = (std::filesystem::path(lora_dir) / "adapter_model.safetensors").string();
+        if (!core::sha256_file(lora_path, lora_sha256, err)) {
+            std::fprintf(stderr, "error: --lora %s: %s\n", lora_dir.c_str(), err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "[extensa] dump-hidden: LoRA %s sha256=%s\n", lora_path.c_str(), lora_sha256.c_str());
+    }
 
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
@@ -1391,9 +1416,19 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
+    if (!lora_dir.empty() && (!w.lora_loaded || w.lora_merged_pairs == 0u)) {
+        std::fprintf(stderr, "error: --lora %s was requested but no LoRA pairs were applied (loaded=%d merged=%u/%u)\n",
+                     lora_dir.c_str(), w.lora_loaded ? 1 : 0, w.lora_merged_pairs, w.lora_total_pairs);
+        return 1;
+    }
     Qwen4Engine eng;
     if (!eng.init(&w, ctx_tokens, err, nullptr, vram_headroom_mib, ple_cache_mb, q4_kv, /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
+        return 1;
+    }
+    if (eng.q4_kv() != q4_kv) {
+        std::fprintf(stderr, "error: engine KV mode (%s) differs from the requested mode (%s)\n",
+                     eng.q4_kv() ? "int4" : "int8", q4_kv ? "int4" : "int8");
         return 1;
     }
     eng.set_deterministic_promotions(true);
@@ -1531,8 +1566,24 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     mfs << "  \"version\": " << kHiddenShardVersion << ",\n";
     mfs << "  \"mode\": \"" << (parity_decode ? "parity_decode" : "prefill") << "\",\n";
     mfs << "  \"model_dir\": \"" << json_escape_str(model_dir) << "\",\n";
+    mfs << "  \"prefill_mode\": \"" << (parity_decode ? "parity_decode" : "prefill") << "\",\n";
     mfs << "  \"lora_dir\": \"" << json_escape_str(lora_dir) << "\",\n";
+    if (lora_dir.empty()) {
+        mfs << "  \"lora_path\": null,\n";
+        mfs << "  \"lora_sha256\": null,\n";
+    } else {
+        mfs << "  \"lora_path\": \"" << json_escape_str(lora_path) << "\",\n";
+        mfs << "  \"lora_sha256\": \"" << lora_sha256 << "\",\n";
+    }
     mfs << "  \"lora_scale\": " << lora_scale << ",\n";
+    mfs << "  \"lora_effective_scale\": " << w.lora_effective_scale << ",\n";
+    mfs << "  \"lora_merged_pairs\": " << w.lora_merged_pairs << ",\n";
+    mfs << "  \"lora_total_pairs\": " << w.lora_total_pairs << ",\n";
+    mfs << "  \"kv_mode\": \"" << (eng.q4_kv() ? "int4" : "int8") << "\",\n";
+    mfs << "  \"kv_mode_explicit\": " << (kv_mode_explicit ? "true" : "false") << ",\n";
+    mfs << "  \"ctx\": " << ctx_tokens << ",\n";
+    mfs << "  \"max_seq_len\": " << eff_max_seq_len << ",\n";
+    mfs << "  \"longest_seq_len\": " << max_seq_len << ",\n";
     mfs << "  \"hidden_size\": " << Qwen4A3BShape::kHiddenSize << ",\n";
     mfs << "  \"vocab_size\": " << Qwen4A3BShape::kVocabSize << ",\n";
     mfs << "  \"tap_dtype\": \"" << (tap_fp8 ? "fp8" : "bf16") << "\",\n";
@@ -2053,6 +2104,8 @@ int main(int argc, char** argv) {
     bool dump_fp8_tc_set = false;
     uint32_t dump_parity_chunk = 8u;
     bool dump_parity_chunk_set = false;
+    uint32_t dump_max_seq_len = 0u;
+    bool dump_max_seq_len_set = false;
     bool dump_parity_decode = false;
     bool dump_shard_tokens_set = false;
 
@@ -2282,6 +2335,12 @@ int main(int argc, char** argv) {
             }
             dump_fp8_tc = (v != 0u);
             dump_fp8_tc_set = true;
+        } else if (a == "--max-seq-len" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], dump_max_seq_len, 1u, 1048576u)) {
+                std::fprintf(stderr, "invalid --max-seq-len (expected 1..1048576)\n");
+                return 2;
+            }
+            dump_max_seq_len_set = true;
         } else if (a == "--parity-decode") {
             dump_parity_decode = true;
         } else if (a == "--parity-chunk" && i + 1 < argc) {
@@ -2322,9 +2381,9 @@ int main(int argc, char** argv) {
     }
     if ((!dump_input_jsonl.empty() || !dump_output_dir.empty() || !dump_lm_head_path.empty() ||
          dump_shard_tokens_set || dump_layers_set || dump_tap_dtype_set || dump_fp8_tc_set || dump_parity_decode ||
-         dump_parity_chunk_set) &&
+         dump_parity_chunk_set || dump_max_seq_len_set) &&
         cmd != "dump-hidden") {
-        std::fprintf(stderr, "error: dump-hidden flags (--input/--output/--shard-tokens/--layers/--tap-dtype/--fp8-tc/--parity-decode/--parity-chunk/--dump-lm-head) are only valid for dump-hidden\n");
+        std::fprintf(stderr, "error: dump-hidden flags (--input/--output/--shard-tokens/--layers/--tap-dtype/--fp8-tc/--parity-decode/--parity-chunk/--max-seq-len/--dump-lm-head) are only valid for dump-hidden\n");
         return 2;
     }
     if (cmd == "dump-hidden" && model_dir.empty()) {
@@ -2512,7 +2571,8 @@ int main(int argc, char** argv) {
             return cmd_dump_hidden_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied,
                                          dump_input_jsonl, prompt, pretokenized_ids, eff_out_dir, dump_lm_head_path,
                                          dump_shard_tokens, tap_layers, dump_tap_fp8, dump_fp8_tc, dump_parity_decode, dump_parity_chunk,
-                                         ctx_tokens, q4_kv, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store);
+                                         ctx_tokens, dump_max_seq_len, q4_kv, kv_mode_explicit, direct_ple,
+                                         vram_headroom_mib, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;

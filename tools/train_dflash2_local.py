@@ -4,37 +4,46 @@
 Loads contiguous sequential binary shards dumped by `extensa dump-hidden`
 (W4A16 + deterministic NVFP4+Q6_32+LoRA taps & post-mixer final_hidden),
 warm-starts from an existing drop-in B=8 DFlash2 checkpoint (`incoai` / `RadixArk`),
-trains with multi-temperature distillation + soft selector KL + NVFP4 4/6 QAT STE + EMA,
+trains with Dual-Target WTV (T=0.7 exact full-vocab) + SoloSpec EAL + TVP annealing
++ soft selector KL (with 25% scheduled predecessor sampling) + consecutive-block anchor chains
++ split AdamW param groups + decoupled proximal anchor decay + BF16 autocast SDPA/linears
++ NVFP4 4/6 QAT STE + pre-QAT & QAT EMA + periodic/SIGTERM crash-save,
 and exports drop-in 81-tensor BF16 `model.safetensors` + `config.json` checkpoints
-(including an automatic pre-QAT BF16 snapshot for live ABBA gating).
+(including an automatic pre-QAT EMA BF16 snapshot `ckpt-pre-qat` for live ABBA gating
+and Stage B warm-start).
 
-Loss:
-  L = sum_{j=1..7} w_j * [
-      0.45 * (0.7^2) * KL(p_{T=0.7} || q_{T=0.7})
-    + 0.30 * KL(p_{T=1.0} || q_{T=1.0})
-    + 0.25 * CE(q_{T=1.0}, argmax p)
+Loss (whole-anchor chunked, anchors_per_chunk = loss_chunk // 7 = 73 for B=8):
+  L = sum_{j=0..6} w_j * [
+      0.35 * (0.7^2) * KL(p_{T=0.7} || q_{T=0.7})
+    + 0.15 * KL(p_{T=1.0} || q_{T=1.0})
+    + 0.15 * CE(q_{T=1.0}, argmax p)
     + sel_weight * soft_selector_KL(S_j, p_{T=0.7}|top16)
-  ] + anchor_pull * ||theta - theta_init||^2
+  ] + lambda_eal(step) * L_EAL_WTV(p_{0.7}, q_{0.7}, q_{1.0})
+  + decoupled proximal anchor decay on transformer matrices only (in torch.no_grad()).
 
 Usage:
   python3 tools/train_dflash2_local.py \\
-      --shards-dir /srv/datasets/dflash2-v05-cache \\
-      --lm-head /srv/datasets/dflash2-v05-cache/lm_head.bf16 \\
+      --shards-dir /path/to/dflash2-v05-cache \\
+      --lm-head /path/to/dflash2-v05-cache/lm_head.bf16 \\
       --base-model /path/to/Qwen4-35B-A3B-NVFP4 \\
       --init-drafter /path/to/qwen4-35b-a3b-dflash2-incoai \\
-      --out-dir /srv/checkpoints/dflash2-v05-local
+      --out-dir /path/to/dflash2-v05-local
 
   # Self-test (runs full PyTorch STE/loss/81-tensor test if torch is installed,
-  # or pure-NumPy shard + NVFP4 4/6 + loss + schema parity test otherwise):
+  # or pure-NumPy shard + NVFP4 4/6 + WTV/EAL + param-group + provenance test otherwise):
   python3 tools/train_dflash2_local.py --self-test
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import hashlib
 import json
 import math
+import os
 import shutil
+import signal
 import struct
 import sys
 import tempfile
@@ -134,6 +143,194 @@ def expected_dflash2_tensor_names(num_layers: int = 5) -> list[str]:
     return names
 
 
+def classify_param_group(name: str) -> str:
+    """Split DFlash2 parameters into 3 optimizer groups to prevent codebook/norm decay tug-of-war.
+
+    - "codebooks": selector predecessor/successor codebooks (127.1M params) -> weight_decay=0.0, scaled LR, no anchor pull.
+    - "no_decay":  RMSNorm weights & conv base_kernels -> weight_decay=0.0, full LR, no anchor pull.
+    - "decay":     47 transformer linear weight matrices -> weight_decay>0, full LR, decoupled proximal anchor decay.
+    """
+    if "predecessor_codebook" in name or "successor_codebook" in name:
+        return "codebooks"
+    if "norm" in name or "base_kernel" in name:
+        return "no_decay"
+    return "decay"
+
+
+def anchors_per_chunk_for(loss_chunk: int, block_size: int = 8) -> int:
+    """Whole-anchor chunk count so all (block_size - 1) slots of an anchor stay together.
+
+    Fixes the 512 % 7 = 1 split-anchor bug: for B=8 and loss_chunk=512, returns 73 (<= 511 rows).
+    """
+    slots = max(1, int(block_size) - 1)
+    return max(1, int(loss_chunk) // slots)
+
+
+def anneal_eal_weight(step: int, total_steps: int, target_weight: float, warmup_frac: float = 0.20) -> float:
+    """TVP linear annealing for lambda_eal: ramps 0.0 -> target_weight over first warmup_frac of steps."""
+    if target_weight <= 0.0:
+        return 0.0
+    if warmup_frac <= 0.0:
+        return float(target_weight)
+    warmup_steps = max(1, int(round(max(1, total_steps) * warmup_frac)))
+    return float(target_weight) * min(1.0, max(0.0, float(step)) / float(warmup_steps))
+
+
+def sample_anchors(
+    valid_anchors: np.ndarray,
+    max_anchors: int,
+    rng: np.random.Generator,
+    block_size: int = 8,
+    chain_frac: float = 0.5,
+) -> np.ndarray:
+    """Sample up to max_anchors valid anchors: chain_frac consecutive 2-4 step chains + uniform remainder.
+
+    Consecutive chains [a, a+k1, a+k1+k2, ...] with stride k in [2, block_size - 1] simulate multi-round
+    speculative advances without altering runtime MASK slot inputs (zero train-inference mismatch).
+    """
+    va = np.asarray(valid_anchors, dtype=np.int64)
+    if va.size <= max_anchors:
+        return np.sort(va)
+    if chain_frac <= 0.0:
+        return np.sort(rng.choice(va, size=max_anchors, replace=False))
+
+    valid_set = set(int(x) for x in va.tolist())
+    n_chain_target = min(max_anchors, max(0, int(round(max_anchors * min(1.0, chain_frac)))))
+    selected: set[int] = set()
+    max_step = max(2, int(block_size) - 1)
+    attempts = 0
+    max_attempts = max(64, n_chain_target * 6)
+    while len(selected) < n_chain_target and attempts < max_attempts:
+        attempts += 1
+        cur = int(va[int(rng.integers(0, va.size))])
+        if cur in selected:
+            continue
+        chain_len = int(rng.integers(2, 5))  # 2..4 step consecutive chain
+        selected.add(cur)
+        for _ in range(chain_len - 1):
+            if len(selected) >= n_chain_target:
+                break
+            nxt = cur + int(rng.integers(2, max_step + 1))
+            if nxt in valid_set and nxt not in selected:
+                selected.add(nxt)
+                cur = nxt
+            else:
+                break
+
+    rem = max_anchors - len(selected)
+    if rem > 0:
+        pool = np.array([x for x in va.tolist() if x not in selected], dtype=np.int64)
+        if pool.size > 0:
+            take = min(rem, int(pool.size))
+            extra = rng.choice(pool, size=take, replace=False)
+            selected.update(int(x) for x in extra.tolist())
+    return np.sort(np.fromiter(selected, dtype=np.int64, count=len(selected)))
+
+
+def inspect_shards_provenance(
+    shards_dir: Path,
+    expected_lora_sha256: str | None = None,
+    require_parity_pass: bool = False,
+    parity_report_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read and validate LoRA / Step-0 parity provenance from shard manifest.json and optional parity report."""
+    manifest_path = shards_dir / "manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    lora_path = manifest.get("lora_path") or manifest.get("lora")
+    lora_sha256 = manifest.get("lora_sha256")
+    if expected_lora_sha256 is not None and lora_sha256 is None and manifest.get("lora_dir"):
+        adapter = Path(manifest["lora_dir"]) / "adapter_model.safetensors"
+        if adapter.is_file():
+            digest = hashlib.sha256()
+            with adapter.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+            lora_sha256 = digest.hexdigest()
+    if expected_lora_sha256 is not None:
+        if lora_sha256 is None:
+            raise ValueError(
+                f"{shards_dir}: --expect-lora-sha256={expected_lora_sha256} requested, "
+                "but manifest.json has no lora_sha256 provenance field"
+            )
+        if str(lora_sha256).lower() != str(expected_lora_sha256).lower():
+            raise ValueError(
+                f"{shards_dir}: shard manifest lora_sha256={lora_sha256!r} != expected {expected_lora_sha256!r} "
+                "(refusing to mix Stage A base and Stage B LoRA shards!)"
+            )
+
+    parity_report: dict[str, Any] | None = None
+    parity_passed: bool | None = None
+    if isinstance(manifest.get("parity_report"), dict):
+        parity_report = manifest["parity_report"]
+        if "pass" in parity_report:
+            parity_passed = bool(parity_report["pass"])
+    if "parity_passed" in manifest and parity_passed is None:
+        parity_passed = bool(manifest["parity_passed"])
+
+    if parity_report_path is not None:
+        if not parity_report_path.is_file():
+            raise FileNotFoundError(f"parity report not found: {parity_report_path}")
+        ext_rep = json.loads(parity_report_path.read_text(encoding="utf-8"))
+        if not isinstance(ext_rep, dict) or "pass" not in ext_rep:
+            raise ValueError(f"{parity_report_path}: invalid parity report JSON (missing 'pass' field)")
+        if not bool(ext_rep["pass"]):
+            raise ValueError(f"{parity_report_path}: Step-0 parity report FAILED (pass=False); refusing to train")
+        if expected_lora_sha256 is not None and isinstance(ext_rep.get("provenance"), dict):
+            for side, prov in ext_rep["provenance"].items():
+                got = (prov or {}).get("lora_sha256")
+                if str(got).lower() != str(expected_lora_sha256).lower():
+                    raise ValueError(f"{parity_report_path}: parity receipt {side} lora_sha256={got!r} != expected "
+                                     f"{expected_lora_sha256!r} (receipt is for a different adapter)")
+        parity_report = ext_rep
+        parity_passed = True
+
+    if require_parity_pass and parity_passed is not True:
+        raise ValueError(
+            f"{shards_dir}: --require-parity-receipt set, but no passing Step-0 parity receipt was found "
+            "(embed in manifest.json or pass --parity-report FILE)"
+        )
+
+    return {
+        "shards_manifest_path": str(manifest_path) if manifest_path.is_file() else None,
+        "shards_mode": manifest.get("mode"),
+        "lora_path": lora_path,
+        "lora_sha256": lora_sha256,
+        "parity_passed": parity_passed,
+        "parity_report_path": str(parity_report_path) if parity_report_path is not None else None,
+        "parity_kld_mean": (
+            parity_report.get("logits", {}).get("mean_kld") if isinstance(parity_report, dict) else None
+        ),
+        "parity_gate_mode": parity_report.get("kld_gate_mode") if isinstance(parity_report, dict) else None,
+    }
+
+
+def new_accum_stats() -> dict[str, float]:
+    return {
+        "rows": 0.0,
+        "anchors": 0.0,
+        "loss": 0.0,
+        "kl_07": 0.0,
+        "kl_10": 0.0,
+        "ce": 0.0,
+        "sel_kl": 0.0,
+        "eal_wtv": 0.0,
+        "eal_stoch": 0.0,
+        "eal_greedy": 0.0,
+        "w": 0.0,
+        "n_seqs": 0.0,
+    }
+
+
+def merge_accum_stats(acc: dict[str, float], st: dict[str, float]) -> None:
+    for k in ("rows", "anchors", "loss", "kl_07", "kl_10", "ce", "sel_kl", "eal_wtv", "eal_stoch", "eal_greedy", "w"):
+        acc[k] += float(st.get(k, 0.0))
+    if st.get("rows", 0.0) > 0.0:
+        acc["n_seqs"] += 1.0
+
+
 # ---------------------------------------------------------------------------
 # Pure-NumPy reference NVFP4 4/6 quantizer matching src/ops/fp8_pack.cu:153-259
 # ---------------------------------------------------------------------------
@@ -209,9 +406,13 @@ class ShardSequence:
     num_scored: int
     token_ids: np.ndarray        # [seq_len] int32
     scored_mask: np.ndarray      # [seq_len] uint8
-    taps_f32: np.ndarray         # [tap_span_len, num_taps * hidden_size] float32
+    taps_f32: np.ndarray | None  # [tap_span_len, num_taps * hidden_size] float32 (None: raw taps below)
     final_hidden_f32: np.ndarray # [num_scored, hidden_size] float32
     tap_layers: list[int]
+    # Raw on-disk taps, decoded on the training device (4x less host RAM / PCIe than float32):
+    taps_raw: np.ndarray | None = None    # [tap_span_len, num_taps, hidden] uint8 (FP8 E4M3) or uint16 (BF16)
+    tap_scales: np.ndarray | None = None  # [tap_span_len, num_taps] float32 row scales (FP8 only)
+    tap_fp8: bool = False
 
 
 def list_shard_files(shards_dir: Path) -> list[Path]:
@@ -336,6 +537,92 @@ def multi_temp_distill_loss_np(
         "kl_10": float(np.mean(kl_10)),
         "ce": float(np.mean(ce)),
         "sel_kl": float(np.mean(sel_kl)),
+    }
+
+
+def dual_target_wtv_eal_loss_np(
+    logits_p: np.ndarray,
+    logits_q: np.ndarray,
+    valid_mask: np.ndarray,
+    gamma: float = 7.0,
+    eal_weight: float = 1.5,
+    loss_chunk: int = 512,
+) -> dict[str, float]:
+    """Exact NumPy reference for whole-anchor-chunked Dual-Target WTV (T=0.7) + SoloSpec EAL + KL/CE.
+
+    Inputs:
+      logits_p:   [A, S, V] target logits (S = block_size - 1 = 7)
+      logits_q:   [A, S, V] drafter logits
+      valid_mask: [A, S] bool valid slots (enforced contiguous prefix via cumprod)
+    """
+    def log_softmax(x: np.ndarray) -> np.ndarray:
+        m = np.max(x, axis=-1, keepdims=True)
+        z = x - m
+        return z - np.log(np.sum(np.exp(z), axis=-1, keepdims=True))
+
+    A, S, _ = logits_p.shape
+    cum_valid = np.cumprod(valid_mask.astype(np.int32), axis=1).astype(np.float64)
+    valid_len = np.sum(cum_valid, axis=1)
+    total_valid_anchors = max(1, int(np.sum(valid_len > 0.0)))
+    slot_decay = np.exp(-np.arange(S, dtype=np.float64) / float(gamma))[None, :]
+    weight = slot_decay * cum_valid
+    total_w = max(1.0, float(np.sum(weight)))
+
+    ap_chunk = anchors_per_chunk_for(loss_chunk, S + 1)
+    kl_07_sum = kl_10_sum = ce_sum = eal_wtv_sum = eal_s_sum = eal_g_sum = 0.0
+    for a0 in range(0, A, ap_chunk):
+        a1 = min(A, a0 + ap_chunk)
+        cv = cum_valid[a0:a1]
+        vl = valid_len[a0:a1]
+        has_v = (vl > 0.0).astype(np.float64)
+        lp = logits_p[a0:a1].astype(np.float64)
+        lq = logits_q[a0:a1].astype(np.float64)
+        logp_10 = log_softmax(lp)
+        p_10 = np.exp(logp_10)
+        logp_07 = log_softmax(lp / 0.7)
+        p_07 = np.exp(logp_07)
+        logq_10 = log_softmax(lq)
+        logq_07 = log_softmax(lq / 0.7)
+        q_07 = np.exp(logq_07)
+
+        kl_07 = np.sum(p_07 * (logp_07 - logq_07), axis=-1) * (0.7 * 0.7)
+        kl_10 = np.sum(p_10 * (logp_10 - logq_10), axis=-1)
+        lab = np.argmax(lp, axis=-1)
+        a_idx = np.arange(a1 - a0)[:, None]
+        s_idx = np.arange(S)[None, :]
+        ce = -logq_10[a_idx, s_idx, lab]
+
+        alpha_s = np.clip(np.sum(np.minimum(p_07, q_07), axis=-1), 0.0, 1.0)
+        alpha_g = np.clip(np.exp(logq_10[a_idx, s_idx, lab]), 0.0, 1.0)
+
+        a_s_safe = np.where(cv > 0.0, alpha_s, 1.0)
+        a_g_safe = np.where(cv > 0.0, alpha_g, 1.0)
+        surv_s = np.cumprod(a_s_safe, axis=1) * cv
+        surv_g = np.cumprod(a_g_safe, axis=1) * cv
+        eal_s = np.sum(surv_s, axis=1) / np.maximum(vl, 1.0)
+        eal_g = np.sum(surv_g, axis=1) / np.maximum(vl, 1.0)
+        eal_dual = 0.65 * eal_s + 0.35 * eal_g
+        eal_wtv = (1.0 - eal_dual) * has_v
+
+        wt = weight[a0:a1]
+        kl_07_sum += float(np.sum(wt * kl_07))
+        kl_10_sum += float(np.sum(wt * kl_10))
+        ce_sum += float(np.sum(wt * ce))
+        eal_wtv_sum += float(np.sum(eal_wtv))
+        eal_s_sum += float(np.sum(eal_s * has_v))
+        eal_g_sum += float(np.sum(eal_g * has_v))
+
+    token_term = (0.35 * kl_07_sum + 0.15 * kl_10_sum + 0.15 * ce_sum) / total_w
+    eal_term = eal_wtv_sum / float(total_valid_anchors)
+    return {
+        "total": float(token_term + eal_weight * eal_term),
+        "kl_07": float(kl_07_sum / total_w),
+        "kl_10": float(kl_10_sum / total_w),
+        "ce": float(ce_sum / total_w),
+        "eal_wtv": float(eal_term),
+        "eal_stoch": float(eal_s_sum / float(total_valid_anchors)),
+        "eal_greedy": float(eal_g_sum / float(total_valid_anchors)),
+        "anchors_per_chunk": float(ap_chunk),
     }
 
 
@@ -470,6 +757,14 @@ def build_torch_components():
                 target_layer_ids=list(d["target_layer_ids"]),
             )
 
+    def _cuda_autocast_bf16_active(x: torch.Tensor) -> bool:
+        if not x.is_cuda:
+            return False
+        try:
+            return bool(torch.is_autocast_enabled("cuda"))
+        except TypeError:
+            return bool(torch.is_autocast_enabled())
+
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float):
             super().__init__()
@@ -486,8 +781,10 @@ def build_torch_components():
             self.qat_enabled = False
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            w = nvfp4_46_fake_quant_ste(self.weight) if self.qat_enabled else self.weight.float()
-            return F.linear(x.float(), w)
+            w = nvfp4_46_fake_quant_ste(self.weight) if self.qat_enabled else self.weight
+            if _cuda_autocast_bf16_active(x):
+                return F.linear(x.to(torch.bfloat16), w.to(torch.bfloat16))
+            return F.linear(x.float(), w.float())
 
     class DynamicConv(nn.Module):
         def __init__(self, cfg: DFlash2Config):
@@ -498,14 +795,15 @@ def build_torch_components():
             self.kernel_projection = QatLinear(cfg.hidden_size, 4 * self.groups)
 
         def kernels(self, xn: torch.Tensor):
-            dyn = self.kernel_projection(xn).unflatten(-1, (2, 2, self.groups))
+            dyn = self.kernel_projection(xn).float().unflatten(-1, (2, 2, self.groups))
             k = self.base_kernel.float() + dyn.repeat_interleave(self.group, dim=-1)
             return k[..., 0, :, :], k[..., 1, :, :]
 
         @staticmethod
         def apply_kernel(z: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-            prev = F.pad(z[..., :-1, :], (0, 0, 1, 0))
-            return k[..., 0, :] * z + k[..., 1, :] * prev
+            zf = z.float()
+            prev = F.pad(zf[..., :-1, :], (0, 0, 1, 0))
+            return k[..., 0, :] * zf + k[..., 1, :] * prev
 
     def rope_cos_sin(pos: torch.Tensor, head_dim: int, theta: float):
         inv = theta ** (-torch.arange(0, head_dim, 2, dtype=torch.float64, device=pos.device) / head_dim)
@@ -537,16 +835,21 @@ def build_torch_components():
 
         def kv(self, x: torch.Tensor, cs):
             k = self.k_norm(self.k_proj(x).view(-1, self.nkv, self.hd))
-            return apply_rope(k, cs), self.v_proj(x).view(-1, self.nkv, self.hd)
+            return apply_rope(k, cs), self.v_proj(x).float().view(-1, self.nkv, self.hd)
 
         def forward(self, h: torch.Tensor, cs, ctx_k: torch.Tensor, ctx_v: torch.Tensor, mask: torch.Tensor):
             q = apply_rope(self.q_norm(self.q_proj(h).view(-1, self.nq, self.hd)), cs)
             k, v = self.kv(h, cs)
             k, v = torch.cat((ctx_k, k), dim=0), torch.cat((ctx_v, v), dim=0)
             rep = self.nq // self.nkv
+            q_t = q.transpose(0, 1)[None]
             k_e = k.transpose(0, 1).repeat_interleave(rep, dim=0)[None]
             v_e = v.transpose(0, 1).repeat_interleave(rep, dim=0)[None]
-            o = F.scaled_dot_product_attention(q.transpose(0, 1)[None], k_e, v_e, attn_mask=mask[None, None])
+            if _cuda_autocast_bf16_active(q_t):
+                q_t = q_t.to(torch.bfloat16)
+                k_e = k_e.to(torch.bfloat16)
+                v_e = v_e.to(torch.bfloat16)
+            o = F.scaled_dot_product_attention(q_t, k_e, v_e, attn_mask=mask[None, None])
             return self.o_proj(o[0].transpose(0, 1).flatten(1))
 
     class MLP(nn.Module):
@@ -587,9 +890,9 @@ def build_torch_components():
             self.successor_codebook = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.selector_rank))
 
         def score(self, cand_ids: torch.Tensor, unary: torch.Tensor, hidden: torch.Tensor, prev_ids: torch.Tensor):
-            ctx = F.embedding(prev_ids, self.predecessor_codebook).float() * self.hidden_projection(hidden)
+            ctx = F.embedding(prev_ids, self.predecessor_codebook).float() * self.hidden_projection(hidden).float()
             succ = F.embedding(cand_ids, self.successor_codebook).float()
-            return unary + torch.einsum("nr,nkr->nk", ctx, succ)
+            return unary.float() + torch.einsum("nr,nkr->nk", ctx, succ)
 
     class DFlash2DraftModel(nn.Module):
         def __init__(self, cfg: DFlash2Config):
@@ -658,6 +961,27 @@ def build_torch_components():
                 x = layer(x, cs, k[lo - start : hi - start], v[lo - start : hi - start], mask)
             return self.norm(x[:, 1:])
 
+    _LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+    def seq_taps_to_device(seq: ShardSequence, n: int, device: torch.device) -> torch.Tensor:
+        """First n tap rows of seq as float32 [n, num_taps * hidden] on device (raw taps decoded on device)."""
+        if seq.taps_f32 is not None:
+            return torch.from_numpy(np.ascontiguousarray(seq.taps_f32[:n])).to(device=device, dtype=torch.float32)
+        assert seq.taps_raw is not None, "sequence carries neither decoded nor raw taps"
+        raw = torch.from_numpy(np.ascontiguousarray(seq.taps_raw[:n])).to(device)
+        if not seq.tap_fp8:
+            return raw.view(torch.bfloat16).float().reshape(n, -1)
+        sc = torch.from_numpy(np.ascontiguousarray(seq.tap_scales[:n])).to(device=device, dtype=torch.float32)
+        if hasattr(torch, "float8_e4m3fn"):
+            vals = raw.view(torch.float8_e4m3fn).float()
+        else:  # pragma: no cover - torch < 2.1
+            lut = _LUT_CACHE.get(device)
+            if lut is None:
+                lut = torch.from_numpy(FP8_E4M3_LUT).to(device)
+                _LUT_CACHE[device] = lut
+            vals = lut[raw.long()]
+        return (vals * sc[..., None]).reshape(n, -1)
+
     class ModelEMA:
         def __init__(self, model: nn.Module, decay: float = 0.995):
             self.decay = decay
@@ -672,11 +996,59 @@ def build_torch_components():
         def export_state_dict_bf16(self) -> dict[str, torch.Tensor]:
             return {k: v.to("cpu", dtype=torch.bfloat16).contiguous() for k, v in self.shadow.items()}
 
+    def build_adamw_param_groups(
+        model: nn.Module,
+        lr: float,
+        weight_decay: float,
+        codebook_lr_scale: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, list[nn.Parameter]] = {"decay": [], "no_decay": [], "codebooks": []}
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            buckets[classify_param_group(name)].append(p)
+        groups: list[dict[str, Any]] = []
+        if buckets["decay"]:
+            groups.append(
+                {"group_name": "decay", "params": buckets["decay"], "weight_decay": float(weight_decay),
+                 "lr": float(lr), "lr_scale": 1.0}
+            )
+        if buckets["no_decay"]:
+            groups.append(
+                {"group_name": "no_decay", "params": buckets["no_decay"], "weight_decay": 0.0,
+                 "lr": float(lr), "lr_scale": 1.0}
+            )
+        if buckets["codebooks"]:
+            groups.append(
+                {"group_name": "codebooks", "params": buckets["codebooks"], "weight_decay": 0.0,
+                 "lr": float(lr) * float(codebook_lr_scale), "lr_scale": float(codebook_lr_scale)}
+            )
+        return groups
+
+    @torch.no_grad()
+    def apply_proximal_anchor_decay(
+        model: nn.Module,
+        init_params: dict[str, torch.Tensor],
+        lr_now: float,
+        anchor_pull: float,
+    ) -> None:
+        """Decoupled proximal anchor decay on transformer matrices only (avoids Adam sign-step distortion)."""
+        if anchor_pull <= 0.0 or not init_params:
+            return
+        alpha = min(0.5, max(0.0, float(lr_now) * float(anchor_pull)))
+        if alpha <= 0.0:
+            return
+        for name, p in model.named_parameters():
+            init_p = init_params.get(name)
+            if init_p is not None:
+                p.add_(init_p - p, alpha=alpha)
+
     def save_bf16_checkpoint(
         state_dict: dict[str, torch.Tensor],
         src_config_path: Path,
         out_dir: Path,
         num_layers: int = 5,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         from safetensors.torch import save_file  # type: ignore
 
@@ -687,8 +1059,17 @@ def build_torch_components():
         bad = [k for k, v in sd_bf16.items() if not bool(torch.isfinite(v).all())]
         assert not bad, f"refusing to export non-finite tensors: {bad[:4]}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        save_file(sd_bf16, str(out_dir / "model.safetensors"))
-        shutil.copyfile(src_config_path, out_dir / "config.json")
+        pid = os.getpid()
+        tmp_st = out_dir / f".model.safetensors.tmp.{pid}"
+        tmp_cfg = out_dir / f".config.json.tmp.{pid}"
+        save_file(sd_bf16, str(tmp_st))
+        shutil.copyfile(src_config_path, tmp_cfg)
+        os.replace(tmp_st, out_dir / "model.safetensors")
+        os.replace(tmp_cfg, out_dir / "config.json")
+        if metadata is not None:
+            tmp_meta = out_dir / f".checkpoint_state.json.tmp.{pid}"
+            tmp_meta.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_meta, out_dir / "checkpoint_state.json")
 
     def load_embed_tokens_from_base(base_model_dir: Path, vocab_size: int, hidden_size: int) -> torch.Tensor:
         from safetensors import safe_open  # type: ignore
@@ -729,11 +1110,18 @@ def build_torch_components():
         loss_chunk: int,
         grad_accum_div: float,
         rng: np.random.Generator,
+        *,
+        eal_weight: float = 1.5,
+        chain_anchor_frac: float = 0.5,
+        pred_sample_prob: float = 0.25,
+        bf16_amp: bool = True,
+        torch_gen: "torch.Generator | None" = None,
     ) -> dict[str, float]:
         B = draft.cfg.block_size
+        S_slots = B - 1
         scored_pos = np.flatnonzero(seq.scored_mask)
         if scored_pos.size < 2:
-            return {"rows": 0.0, "loss": 0.0}
+            return {"rows": 0.0, "anchors": 0.0, "loss": 0.0}
 
         # Map sequence-global position -> dense index inside seq.final_hidden_f32
         pos_to_hid = np.full(seq.seq_len, -1, dtype=np.int32)
@@ -744,15 +1132,12 @@ def build_torch_components():
         min_a = max(1, seq.tap_span_start)
         valid_anchors = scored_pos[(scored_pos >= min_a) & (scored_pos + 1 < seq.seq_len)]
         if valid_anchors.size == 0:
-            return {"rows": 0.0, "loss": 0.0}
-        if valid_anchors.size > max_anchors:
-            chosen = np.sort(rng.choice(valid_anchors, size=max_anchors, replace=False))
-        else:
-            chosen = valid_anchors
+            return {"rows": 0.0, "anchors": 0.0, "loss": 0.0}
+        chosen = sample_anchors(valid_anchors, max_anchors, rng, block_size=B, chain_frac=chain_anchor_frac)
 
         A = int(chosen.size)
-        j_off = np.arange(B - 1, dtype=np.int64)[None, :]  # 0..6 -> predicts pos a+1..a+7 using hid[a+0..a+6]
-        hid_pos = chosen[:, None] + j_off                  # [A, 7]
+        j_off = np.arange(S_slots, dtype=np.int64)[None, :]  # 0..6 -> predicts pos a+1..a+7 using hid[a+0..a+6]
+        hid_pos = chosen[:, None] + j_off                    # [A, 7]
         in_bounds = hid_pos < seq.seq_len - 1
         hid_pos_clamped = np.minimum(hid_pos, seq.seq_len - 1)
         hid_idx = np.where(in_bounds, pos_to_hid[hid_pos_clamped], -1)
@@ -761,42 +1146,72 @@ def build_torch_components():
         valid_slot = np.cumprod(valid_slot.astype(np.int32), axis=1).astype(bool)
 
         if not np.any(valid_slot):
-            return {"rows": 0.0, "loss": 0.0}
+            return {"rows": 0.0, "anchors": 0.0, "loss": 0.0}
 
         max_ctx_pos = int(chosen.max())
         ctx_len = max_ctx_pos - seq.tap_span_start
         if ctx_len <= 0 or ctx_len > seq.tap_span_len:
-            return {"rows": 0.0, "loss": 0.0}
+            return {"rows": 0.0, "anchors": 0.0, "loss": 0.0}
 
-        taps_t = torch.from_numpy(seq.taps_f32[:ctx_len]).to(device=device, dtype=torch.float32)
+        taps_t = seq_taps_to_device(seq, ctx_len, device)
         ids_t = torch.from_numpy(seq.token_ids).to(device=device, dtype=torch.long)
         a_t = torch.from_numpy(chosen).to(device=device, dtype=torch.long)
         hid_t = torch.from_numpy(seq.final_hidden_f32).to(device=device, dtype=torch.float32)
         hid_idx_t = torch.from_numpy(np.maximum(hid_idx, 0)).to(device=device, dtype=torch.long)
         valid_t = torch.from_numpy(valid_slot).to(device=device)
 
-        slot_decay = torch.exp(-torch.arange(B - 1, device=device, dtype=torch.float32) / gamma)[None, :]
-        weight = slot_decay * valid_t.float()
+        slot_decay = torch.exp(-torch.arange(S_slots, device=device, dtype=torch.float32) / gamma)[None, :]
+        cum_valid_all = valid_t.float().cumprod(dim=1)
+        weight = slot_decay * cum_valid_all
         den = weight.sum().clamp_min(1.0) * grad_accum_div
+        total_valid_anchors = int((cum_valid_all.sum(dim=1) > 0.0).sum().item())
+        if total_valid_anchors == 0:
+            return {"rows": 0.0, "anchors": 0.0, "loss": 0.0}
+        eal_den = float(total_valid_anchors) * grad_accum_div
 
-        context = draft.encode_context(taps_t, start=seq.tap_span_start)
-        h_all = draft.draft_hidden(context, ids_t[a_t], a_t, embed_w, start=seq.tap_span_start)
+        use_amp = bool(bf16_amp and device.type == "cuda")
+        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
+        with amp_ctx:
+            context = draft.encode_context(taps_t, start=seq.tap_span_start)
+            h_all = draft.draft_hidden(context, ids_t[a_t], a_t, embed_w, start=seq.tap_span_start)
 
-        ai, ji = valid_t.nonzero(as_tuple=True)
-        h_rows = h_all[ai, ji]
-        leaf = h_rows.detach().requires_grad_()
-        prev_pos = a_t[ai] + ji  # predecessor token id for slot j=ji+1 is ids[a + ji]
-        prev_ids = ids_t[prev_pos]
-        tgt_hid_idx = hid_idx_t[ai, ji]
-        row_wt = weight[ai, ji]
+        # Whole-anchor chunking: anchors_per_chunk = max(1, loss_chunk // 7) = 73 (<= 511 rows).
+        # Guarantees all 7 slots of every anchor stay in the same chunk for exact EAL/WTV survival products
+        # AND for 25% scheduled predecessor sampling from slot j-1's own argmax prediction!
+        anchors_per_chunk = anchors_per_chunk_for(loss_chunk, B)
+        leaf_all = h_all.detach().requires_grad_()
 
         lm_f32 = lm_head_w.float() if lm_head_w.device.type == "cpu" else lm_head_w
-        stats = {"rows": float(ai.numel()), "loss": 0.0, "kl_07": 0.0, "kl_10": 0.0, "ce": 0.0, "sel_kl": 0.0, "w": 0.0}
+        stats = {
+            "rows": 0.0,
+            "anchors": float(total_valid_anchors),
+            "loss": 0.0,
+            "kl_07": 0.0,
+            "kl_10": 0.0,
+            "ce": 0.0,
+            "sel_kl": 0.0,
+            "eal_wtv": 0.0,
+            "eal_stoch": 0.0,
+            "eal_greedy": 0.0,
+            "w": 0.0,
+        }
 
-        for r in torch.arange(ai.numel(), device=device).split(loss_chunk):
-            h = leaf[r]
-            wt = row_wt[r]
-            h_tgt = hid_t[tgt_hid_idx[r]]
+        for a0 in range(0, A, anchors_per_chunk):
+            a1 = min(A, a0 + anchors_per_chunk)
+            C_chunk = a1 - a0
+            valid_c = valid_t[a0:a1]
+            cum_valid_c = valid_c.float().cumprod(dim=1)
+            valid_len_c = cum_valid_c.sum(dim=1)
+            has_valid_c = valid_len_c > 0.0
+            ci, ji = (cum_valid_c > 0.0).nonzero(as_tuple=True)
+            if ci.numel() == 0:
+                continue
+
+            h_c = leaf_all[a0:a1]
+            h = h_c[ci, ji]
+            wt = weight[a0:a1][ci, ji]
+            h_tgt = hid_t[hid_idx_t[a0:a1][ci, ji]]
+
             if lm_head_w.device.type == "cuda":
                 logits_q = F.linear(h.to(torch.bfloat16), lm_head_w).float()
                 with torch.no_grad():
@@ -819,9 +1234,52 @@ def build_torch_components():
             kl_10 = (p_10 * (logp_10 - logq_10)).sum(dim=-1)
             ce = -logq_10.gather(1, lab[:, None])[:, 0]
 
-            # Soft top-16 target-mass-weighted selector KL
+            # Dual-Target WTV (exact full-vocab T=0.7 overlap) + SoloSpec EAL (greedy argmax acceptance)
+            alpha_stoch_flat = torch.minimum(p_07, logq_07.exp()).sum(dim=-1).clamp(0.0, 1.0)
+            alpha_greedy_flat = logq_10.gather(1, lab[:, None])[:, 0].exp().clamp(0.0, 1.0)
+
+            alpha_stoch = torch.zeros((C_chunk, S_slots), device=device, dtype=torch.float32)
+            alpha_greedy = torch.zeros((C_chunk, S_slots), device=device, dtype=torch.float32)
+            alpha_stoch[ci, ji] = alpha_stoch_flat
+            alpha_greedy[ci, ji] = alpha_greedy_flat
+
+            # Explicit S_slots-step survival product (avoids cumprod 0/0 backward edge cases)
+            surv_s_terms = []
+            surv_g_terms = []
+            run_s = torch.ones((C_chunk,), device=device, dtype=torch.float32)
+            run_g = torch.ones((C_chunk,), device=device, dtype=torch.float32)
+            for k in range(S_slots):
+                m_k = cum_valid_c[:, k]
+                run_s = run_s * torch.where(m_k > 0.0, alpha_stoch[:, k], torch.ones_like(run_s))
+                run_g = run_g * torch.where(m_k > 0.0, alpha_greedy[:, k], torch.ones_like(run_g))
+                surv_s_terms.append(run_s * m_k)
+                surv_g_terms.append(run_g * m_k)
+            surv_s = torch.stack(surv_s_terms, dim=1)
+            surv_g = torch.stack(surv_g_terms, dim=1)
+            eal_s_per_anchor = surv_s.sum(dim=1) / valid_len_c.clamp_min(1.0)
+            eal_g_per_anchor = surv_g.sum(dim=1) / valid_len_c.clamp_min(1.0)
+            eal_dual_per_anchor = 0.65 * eal_s_per_anchor + 0.35 * eal_g_per_anchor
+            eal_wtv_per_anchor = (1.0 - eal_dual_per_anchor) * has_valid_c.float()
+
+            # Soft top-16 target-mass-weighted selector KL with 25% scheduled predecessor sampling (ji >= 1)
+            with torch.no_grad():
+                gt_prev_ids = ids_t[a_t[a0:a1][ci] + ji]
+                if pred_sample_prob > 0.0:
+                    pred_tok_grid = torch.full((C_chunk, S_slots), -1, device=device, dtype=torch.long)
+                    pred_tok_grid[ci, ji] = logits_q.argmax(dim=-1)
+                    prev_j_clamped = (ji - 1).clamp_min(0)
+                    draft_prev_ids = pred_tok_grid[ci, prev_j_clamped]
+                    use_draft = (
+                        (ji > 0)
+                        & (draft_prev_ids >= 0)
+                        & (torch.rand(ji.shape, device=device, generator=torch_gen) < float(pred_sample_prob))
+                    )
+                    prev_ids_chunk = torch.where(use_draft, draft_prev_ids, gt_prev_ids)
+                else:
+                    prev_ids_chunk = gt_prev_ids
+
             unary, cand = logits_q.topk(draft.cfg.selector_top_k, dim=-1)
-            score = draft.candidate_selector.score(cand, unary, h, prev_ids[r])
+            score = draft.candidate_selector.score(cand, unary, h, prev_ids_chunk)
             with torch.no_grad():
                 p_cand_raw = p_07.gather(1, cand)
                 cand_mass = p_cand_raw.sum(dim=-1, keepdim=True)
@@ -830,19 +1288,25 @@ def build_torch_components():
             log_sel = F.log_softmax(score / 0.7, dim=-1)
             sel_kl = (p_cand * (p_cand.clamp_min(1e-12).log() - log_sel)).sum(dim=-1) * has_mass * (0.7 * 0.7)
 
-            chunk_loss = (wt * (0.45 * kl_07 + 0.30 * kl_10 + 0.25 * ce + sel_weight * sel_kl)).sum() / den
+            token_loss = (wt * (0.35 * kl_07 + 0.15 * kl_10 + 0.15 * ce + sel_weight * sel_kl)).sum() / den
+            eal_loss = eal_wtv_per_anchor.sum() / eal_den
+            chunk_loss = token_loss + (float(eal_weight) * eal_loss if eal_weight > 0.0 else 0.0)
             chunk_loss.backward()
 
             with torch.no_grad():
-                wsum = float(wt.sum().item())
+                stats["rows"] += float(ci.numel())
                 stats["loss"] += float(chunk_loss.item())
                 stats["kl_07"] += float((wt * kl_07).sum().item())
                 stats["kl_10"] += float((wt * kl_10).sum().item())
                 stats["ce"] += float((wt * ce).sum().item())
                 stats["sel_kl"] += float((wt * sel_kl).sum().item())
-                stats["w"] += wsum
+                stats["eal_wtv"] += float(eal_wtv_per_anchor.sum().item())
+                stats["eal_stoch"] += float((eal_s_per_anchor * has_valid_c.float()).sum().item())
+                stats["eal_greedy"] += float((eal_g_per_anchor * has_valid_c.float()).sum().item())
+                stats["w"] += float(wt.sum().item())
 
-        h_rows.backward(leaf.grad)
+        if leaf_all.grad is not None:
+            h_all.backward(leaf_all.grad)
         return stats
 
     return {
@@ -850,10 +1314,13 @@ def build_torch_components():
         "DFlash2Config": DFlash2Config,
         "DFlash2DraftModel": DFlash2DraftModel,
         "ModelEMA": ModelEMA,
+        "build_adamw_param_groups": build_adamw_param_groups,
+        "apply_proximal_anchor_decay": apply_proximal_anchor_decay,
         "save_bf16_checkpoint": save_bf16_checkpoint,
         "load_embed_tokens_from_base": load_embed_tokens_from_base,
         "load_lm_head_bf16": load_lm_head_bf16,
         "sequence_step_backward": sequence_step_backward,
+        "seq_taps_to_device": seq_taps_to_device,
     }
 
 
@@ -862,204 +1329,831 @@ def cosine_lr(progress: float, lr_start: float, lr_end: float) -> float:
     return lr_end + 0.5 * (lr_start - lr_end) * (1.0 + math.cos(math.pi * p))
 
 
+def lr_at_step(step: int, *, total_steps: int, warmup_steps: int, qat_start_step: int, lr: float,
+               qat_lr_start: float, qat_lr_end: float) -> float:
+    """Two-phase schedule: linear warmup -> cosine lr -> qat_lr_start over the BF16 phase, then cosine
+    qat_lr_start -> qat_lr_end over the QAT phase (qat_start_step == total_steps disables QAT)."""
+    if step < qat_start_step:
+        if step < warmup_steps:
+            return lr * float(step + 1) / float(warmup_steps)
+        prog = (step - warmup_steps) / max(1, qat_start_step - warmup_steps)
+        end = qat_lr_start if qat_start_step < total_steps else qat_lr_end
+        return cosine_lr(prog, lr, end)
+    prog = (step - qat_start_step) / max(1, total_steps - qat_start_step)
+    return cosine_lr(prog, qat_lr_start, qat_lr_end)
+
+
+# ---------------------------------------------------------------------------
+# Sequence-level index across every shard of every dump directory
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class SeqIndexEntry:
+    shard: int        # index into ShardIndex.shards
+    offset: int       # byte offset of the 32-byte sequence header
+    seq_id: int
+    seq_len: int
+    num_scored: int
+
+
+@dataclass
+class ShardInfo:
+    path: Path
+    flags: int
+    hidden_size: int
+    num_taps: int
+    tap_layers: list[int]
+
+    @property
+    def tap_fp8(self) -> bool:
+        return bool(self.flags & FLAG_TAP_FP8)
+
+
+@dataclass
+class ShardIndex:
+    shards: list[ShardInfo]
+    entries: list[SeqIndexEntry]
+
+
+def _seq_payload_bytes(info: ShardInfo, seq_len: int, tap_len: int, num_scored: int) -> int:
+    taps = tap_len * info.num_taps * info.hidden_size * (1 if info.tap_fp8 else 2)
+    scales = tap_len * info.num_taps * 4 if info.tap_fp8 else 0
+    return seq_len * 4 + seq_len + taps + scales + num_scored * info.hidden_size * 2
+
+
+def index_shard_file(path: Path, expected_layers: list[int] | None, hidden_size: int | None) -> tuple[ShardInfo, list[tuple[int, int, int, int]]]:
+    """Validate an EXTHID01 shard and return (info, [(offset, seq_id, seq_len, num_scored), ...]).
+
+    Only headers are read (payloads are skipped with seek), and the walk must land exactly on EOF,
+    so truncated or corrupt shards are rejected before training starts.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        raw = fh.read(SHARD_HEADER_SIZE)
+        if len(raw) != SHARD_HEADER_SIZE:
+            raise ValueError(f"{path}: truncated header")
+        u = struct.unpack(SHARD_HEADER_FMT, raw)
+        if u[0] != SHARD_MAGIC or u[1] != SHARD_VERSION:
+            raise ValueError(f"{path}: invalid magic/version {u[0]!r}/{u[1]}")
+        flags, h, num_taps = int(u[2]), int(u[3]), int(u[4])
+        tap_layers = list(u[5:5 + num_taps])
+        validate_training_shard_header(path, flags, tap_layers, expected_layers)
+        if hidden_size is not None and h != hidden_size:
+            raise ValueError(f"{path}: hidden_size {h} != drafter hidden_size {hidden_size}")
+        info = ShardInfo(path=path, flags=flags, hidden_size=h, num_taps=num_taps, tap_layers=tap_layers)
+        out: list[tuple[int, int, int, int]] = []
+        off = SHARD_HEADER_SIZE
+        for i in range(int(u[13])):
+            fh.seek(off)
+            rs = fh.read(SEQ_HEADER_SIZE)
+            if len(rs) != SEQ_HEADER_SIZE:
+                raise ValueError(f"{path}: truncated sequence header #{i}")
+            seq_id, seq_len, tap_start, tap_len, num_scored, _, _ = struct.unpack(SEQ_HEADER_FMT, rs)
+            if tap_start + tap_len > seq_len or num_scored > seq_len:
+                raise ValueError(f"{path}: inconsistent sequence header #{i} (seq_id={seq_id})")
+            out.append((off, int(seq_id), int(seq_len), int(num_scored)))
+            off += SEQ_HEADER_SIZE + _seq_payload_bytes(info, seq_len, tap_len, num_scored)
+        if off != size:
+            raise ValueError(f"{path}: walked {off} bytes but file has {size} (truncated or trailing data)")
+    return info, out
+
+
+def build_sequence_index(shard_dirs: list[Path], expected_layers: list[int] | None,
+                         hidden_size: int | None) -> ShardIndex:
+    shards: list[ShardInfo] = []
+    entries: list[SeqIndexEntry] = []
+    seen: dict[int, str] = {}
+    for d in shard_dirs:
+        for sp in list_shard_files(d):
+            info, rows = index_shard_file(sp, expected_layers, hidden_size)
+            if shards and (info.flags != shards[0].flags or info.tap_layers != shards[0].tap_layers):
+                raise ValueError(f"{sp}: flags/tap layers differ from {shards[0].path} (mixed dump settings)")
+            si = len(shards)
+            shards.append(info)
+            for off, sid, slen, nsc in rows:
+                if sid in seen:
+                    raise ValueError(f"duplicate seq_id {sid} in {sp} and {seen[sid]} "
+                                     "(same record dumped twice, or ids not globally unique)")
+                seen[sid] = str(sp)
+                entries.append(SeqIndexEntry(si, off, sid, slen, nsc))
+    if not entries:
+        raise ValueError("0 sequences in shards")
+    return ShardIndex(shards, entries)
+
+
+def read_indexed_sequence(index: ShardIndex, e: SeqIndexEntry) -> ShardSequence:
+    """Random-access read of one sequence; taps stay raw (decoded on the training device)."""
+    info = index.shards[e.shard]
+    H, T = info.hidden_size, info.num_taps
+    with info.path.open("rb") as fh:
+        fh.seek(e.offset)
+        seq_id, seq_len, tap_start, tap_len, num_scored, _, _ = struct.unpack(SEQ_HEADER_FMT, fh.read(SEQ_HEADER_SIZE))
+        if seq_id != e.seq_id or seq_len != e.seq_len:
+            raise ValueError(f"{info.path}@{e.offset}: index mismatch (shard changed since indexing?)")
+        def _arr(n: int, dtype: Any) -> np.ndarray:
+            # readinto a fresh writable array (np.frombuffer(bytes) is read-only -> torch warns).
+            out = np.empty(n, dtype=dtype)
+            if fh.readinto(memoryview(out).cast("B")) != out.nbytes:
+                raise ValueError(f"{info.path}@{e.offset}: truncated sequence record")
+            return out
+
+        toks = _arr(seq_len, "<i4")
+        mask = _arr(seq_len, np.uint8)
+        if info.tap_fp8:
+            raw = _arr(tap_len * T * H, np.uint8).reshape(tap_len, T, H)
+            sc = _arr(tap_len * T, "<f4").reshape(tap_len, T)
+        else:
+            raw = _arr(tap_len * T * H, "<u2").reshape(tap_len, T, H)
+            sc = None
+        hid = bf16_u16_to_f32_np(_arr(num_scored * H, "<u2")).reshape(num_scored, H)
+    return ShardSequence(seq_id=seq_id, seq_len=seq_len, tap_span_start=tap_start, tap_span_len=tap_len,
+                         num_scored=num_scored, token_ids=toks, scored_mask=mask, taps_f32=None,
+                         final_hidden_f32=hid, tap_layers=info.tap_layers, taps_raw=raw, tap_scales=sc,
+                         tap_fp8=info.tap_fp8)
+
+
+def is_val_sequence(seq_id: int, val_frac: float, salt: str = "dflash2-val-v1") -> bool:
+    """Deterministic held-out split by sequence id (one id per source conversation / task)."""
+    if val_frac <= 0.0:
+        return False
+    h = int.from_bytes(hashlib.sha256(f"{salt}:{int(seq_id)}".encode()).digest()[:8], "little")
+    return h < int(val_frac * float(1 << 64))
+
+
+def split_train_val(entries: list[SeqIndexEntry], val_frac: float, val_max_seqs: int
+                    ) -> tuple[list[SeqIndexEntry], list[SeqIndexEntry]]:
+    val = [e for e in entries if e.num_scored >= 2 and is_val_sequence(e.seq_id, val_frac)]
+    val.sort(key=lambda e: hashlib.sha256(f"order:{e.seq_id}".encode()).digest())
+    val = val[:val_max_seqs] if val_max_seqs > 0 else val
+    val_ids = {e.seq_id for e in val}
+    train = [e for e in entries if e.num_scored >= 2 and e.seq_id not in val_ids
+             and not is_val_sequence(e.seq_id, val_frac)]
+    return train, val
+
+
+def collect_shard_provenance(shard_dirs: list[Path], *, expect_lora_sha256: str | None, allow_no_lora: bool,
+                             expect_kv_mode: str | None) -> dict[str, Any]:
+    """Hard guard against null/mixed LoRA dumps: every dump dir needs a manifest.json naming the same
+    adapter SHA-256, KV mode, LoRA scale and base model; a null LoRA is refused unless allow_no_lora."""
+    per_dir: list[dict[str, Any]] = []
+    for d in shard_dirs:
+        mp = d / "manifest.json"
+        if not mp.is_file():
+            raise ValueError(f"{d}: manifest.json missing (refusing shards without LoRA/KV provenance)")
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        if m.get("mode") != "prefill":
+            raise ValueError(f"{d}: manifest mode={m.get('mode')!r}; only prefill dumps are trainable")
+        sha = m.get("lora_sha256")
+        if sha is None and "lora_sha256" not in m:
+            raise ValueError(f"{d}: manifest has no lora_sha256 field (dumped by a pre-provenance extensa build)")
+        row = {"dir": str(d), "lora_sha256": sha, "lora_path": m.get("lora_path"), "lora_scale": m.get("lora_scale"),
+               "lora_merged_pairs": m.get("lora_merged_pairs"), "kv_mode": m.get("kv_mode"),
+               "model_dir": m.get("model_dir"), "ctx": m.get("ctx"), "max_seq_len": m.get("max_seq_len"),
+               "total_sequences": m.get("total_sequences"), "total_tokens": m.get("total_tokens")}
+        print(f"[dflash2-local] shard dir {d}: lora_sha256={sha} kv_mode={row['kv_mode']} "
+              f"lora_scale={row['lora_scale']} merged_pairs={row['lora_merged_pairs']} "
+              f"seqs={row['total_sequences']} tokens={row['total_tokens']}", flush=True)
+        if sha is None and not allow_no_lora:
+            raise ValueError(f"{d}: dump has NO LoRA (lora_sha256=null). Refusing to train a drafter for the "
+                             "base model; pass --allow-no-lora only if that is really intended.")
+        if expect_lora_sha256 is not None and (sha is None or sha.lower() != expect_lora_sha256.lower()):
+            raise ValueError(f"{d}: lora_sha256={sha!r} != --expect-lora-sha256 {expect_lora_sha256!r}")
+        if expect_kv_mode is not None and row["kv_mode"] != expect_kv_mode:
+            raise ValueError(f"{d}: kv_mode={row['kv_mode']!r} != --expect-kv-mode {expect_kv_mode!r}")
+        per_dir.append(row)
+    for key in ("lora_sha256", "kv_mode", "lora_scale"):
+        vals = {json.dumps(r[key]) for r in per_dir}
+        if len(vals) > 1:
+            raise ValueError(f"shard dirs disagree on {key}: {sorted(vals)} (refusing to mix dumps)")
+    models = {Path(str(r["model_dir"])).name for r in per_dir}
+    if len(models) > 1:
+        raise ValueError(f"shard dirs come from different base models: {sorted(models)}")
+    return {"lora_sha256": per_dir[0]["lora_sha256"], "kv_mode": per_dir[0]["kv_mode"],
+            "lora_scale": per_dir[0]["lora_scale"], "dirs": per_dir}
+
+
+# ---------------------------------------------------------------------------
+# Runtime-faithful verify-window simulation (mirrors dflash2.cpp / spec_tree.cpp, greedy T=0)
+# ---------------------------------------------------------------------------
+SIM_COST_DEFAULTS = {"verify_fixed_ms": 11.5, "draft_overhead_ms": 1.2, "verify_var_ms": 0.85}  # reset_all()
+
+
+def sim_predict_step_ms(W: int, cost: dict[str, float]) -> float:
+    """SpecCostModel::predict_step_ms, legacy (mode 0) basis."""
+    if W <= 1:
+        return max(0.1, cost["verify_fixed_ms"])
+    n_tiles = float((W + 7) // 8)
+    gpu_fixed = cost["verify_fixed_ms"] * (1.0 + 0.65 * (n_tiles - 1.0))
+    gpu_linear = 0.015 * cost["verify_fixed_ms"] * float(W - 2)
+    cpu_var = cost["verify_var_ms"] * float(W) ** 0.75
+    return max(0.1, cost["draft_overhead_ms"] + gpu_fixed + gpu_linear + cpu_var)
+
+
+def sim_choose_verify_window_mode0(draft_probs: list[float], cost: dict[str, float], max_V: int = 8,
+                                   min_V: int = 3) -> int:
+    """SpecCostModel::choose_verify_window (greedy, no ladder, cold calibration: raw probs clamped)."""
+    if max_V <= 1:
+        return max_V
+    eff_min = min(max(min_V, 2), max_V)
+    if max_V <= eff_min:
+        return max_V
+    cum, exp_tok, best_W, best_rate = 1.0, 1.0, eff_min, -1.0
+    for W in range(2, max_V + 1):
+        j = W - 2
+        q = min(max(float(draft_probs[j]), 0.01), 0.99) if j < len(draft_probs) else 0.35
+        cum *= q
+        exp_tok += cum
+        if W < eff_min:
+            continue
+        rate = exp_tok / sim_predict_step_ms(W, cost)
+        if rate > best_rate:
+            best_rate, best_W = rate, W
+    return best_W
+
+
+def sim_quantize_all_vram_width(V: int, max_V: int) -> int:
+    q = 3 if V <= 3 else (5 if V <= 5 else 8)
+    if q <= max_V:
+        return q
+    for rung in (8, 5, 3):
+        if rung <= max_V:
+            return rung
+    return max_V
+
+
+def sim_causal_trim_mode2(conf: list[float], max_V: int = 8, tau: float = 0.22, kmin: int = 2) -> int:
+    """compute_causal_trim_window(conf, conf, ...) snapped by quantize_all_vram_verify_width (greedy tau 0.22)."""
+    if max_V <= 2:
+        return max_V
+    max_drafts = max_V - 1
+    run, k = 1.0, 0
+    while k < max_drafts and run * float(conf[k]) >= tau:
+        run *= float(conf[k])
+        k += 1
+    keep = min(max_drafts, max(k, kmin))
+    return sim_quantize_all_vram_width(keep + 1, max_V)
+
+
+VAL_SLOTS = 7
+VAL_BINS = 10
+
+
+def new_val_sums() -> dict[str, np.ndarray]:
+    return {
+        "cond_den": np.zeros(VAL_SLOTS), "cond_num": np.zeros(VAL_SLOTS), "cond_p": np.zeros(VAL_SLOTS),
+        "cond_conf": np.zeros(VAL_SLOTS),
+        "bin_n": np.zeros((VAL_SLOTS, VAL_BINS)), "bin_p": np.zeros((VAL_SLOTS, VAL_BINS)),
+        "bin_hit": np.zeros((VAL_SLOTS, VAL_BINS)),
+        "full": np.zeros(1), "tok_b8": np.zeros(1), "tok_m0": np.zeros(1), "tok_m2": np.zeros(1),
+        "v_m0": np.zeros(1), "v_m2": np.zeros(1), "ms_b8": np.zeros(1), "ms_m0": np.zeros(1), "ms_m2": np.zeros(1),
+        "accept_hist": np.zeros(VAL_SLOTS + 1), "seqs": np.zeros(1), "anchors": np.zeros(1),
+    }
+
+
+def accumulate_val_block(sums: dict[str, np.ndarray], drafted: np.ndarray, target: np.ndarray, block_tokens: np.ndarray,
+                         probs: np.ndarray, conf: np.ndarray, cost: dict[str, float], trim_tau: float) -> None:
+    """Score one batch of anchors.
+
+    drafted/target: [A, 7] drafted ids and target argmax ids for slots 0..6 (slot j predicts token a+j+1).
+    block_tokens:   [A, 7] true tokens a+1..a+7. Slot j is evaluable only while the true prefix equals the
+                    target's own greedy continuation (tokens a+1..a+j == target[0..j-1]), which is exactly when
+                    the dumped final_hidden matches what greedy verification would compute.
+    probs:          [A, 7] drafter softmax prob of each drafted token (dflash2 out_probs -> mode 0).
+    conf:           [A, 7] selector top-k max prob (dflash2 out_conf -> mode 2 causal trim).
+    """
+    A = drafted.shape[0]
+    match = drafted == target
+    consistent = np.ones((A, VAL_SLOTS), dtype=bool)
+    if VAL_SLOTS > 1:
+        consistent[:, 1:] = np.cumprod(block_tokens[:, :-1] == target[:, :-1], axis=1).astype(bool)
+    prefix_ok = np.ones((A, VAL_SLOTS), dtype=bool)
+    prefix_ok[:, 1:] = np.cumprod(match[:, :-1], axis=1).astype(bool)
+    cond = prefix_ok & consistent
+    sums["cond_den"] += cond.sum(axis=0)
+    sums["cond_num"] += (cond & match).sum(axis=0)
+    sums["cond_p"] += np.where(cond, probs, 0.0).sum(axis=0)
+    sums["cond_conf"] += np.where(cond, conf, 0.0).sum(axis=0)
+    bins = np.clip((probs * VAL_BINS).astype(np.int64), 0, VAL_BINS - 1)
+    for j in range(VAL_SLOTS):
+        cj = cond[:, j]
+        np.add.at(sums["bin_n"][j], bins[cj, j], 1.0)
+        np.add.at(sums["bin_p"][j], bins[cj, j], probs[cj, j])
+        np.add.at(sums["bin_hit"][j], bins[cj, j], match[cj, j].astype(np.float64))
+    full = consistent[:, -1]
+    lead = np.cumprod(match, axis=1).sum(axis=1)
+    for a in np.flatnonzero(full):
+        L = int(lead[a])
+        v0 = sim_choose_verify_window_mode0(probs[a].tolist(), cost)
+        v2 = sim_causal_trim_mode2(conf[a].tolist(), tau=trim_tau)
+        sums["full"] += 1.0
+        sums["accept_hist"][L] += 1.0
+        sums["tok_b8"] += 1.0 + min(L, 7)
+        sums["tok_m0"] += 1.0 + min(L, v0 - 1)
+        sums["tok_m2"] += 1.0 + min(L, v2 - 1)
+        sums["v_m0"] += v0
+        sums["v_m2"] += v2
+        sums["ms_b8"] += sim_predict_step_ms(8, cost)
+        sums["ms_m0"] += sim_predict_step_ms(v0, cost)
+        sums["ms_m2"] += sim_predict_step_ms(v2, cost)
+    sums["anchors"] += float(A)
+
+
+def finalize_val_sums(s: dict[str, np.ndarray]) -> dict[str, Any]:
+    den = np.maximum(s["cond_den"], 1.0)
+    acc = (s["cond_num"] / den).tolist()
+    mean_p = (s["cond_p"] / den).tolist()
+    ece = []
+    for j in range(VAL_SLOTS):
+        n = s["bin_n"][j]
+        tot = max(1.0, float(n.sum()))
+        gap = np.abs(s["bin_p"][j] - s["bin_hit"][j])  # |sum p - sum hit| per bin = n * |mean p - acc|
+        ece.append(float(gap.sum() / tot))
+    f = max(1.0, float(s["full"][0]))
+    out = {
+        "slot_cond_greedy_acc": [round(x, 5) for x in acc],
+        "slot_cond_events": [int(x) for x in s["cond_den"]],
+        "slot_mean_draft_prob": [round(x, 5) for x in mean_p],
+        "slot_mean_selector_conf": [round(x, 5) for x in (s["cond_conf"] / den).tolist()],
+        "slot_calibration_gap": [round(p - a, 5) for p, a in zip(mean_p, acc)],
+        "slot_ece": [round(x, 5) for x in ece],
+        "deep_slots_5_7_acc": round(float(np.mean(acc[4:7])), 5),
+        "full_window_anchors": int(s["full"][0]),
+        "tok_per_round_b8": round(float(s["tok_b8"][0]) / f, 5),
+        "tok_per_round_mode0": round(float(s["tok_m0"][0]) / f, 5),
+        "tok_per_round_mode2": round(float(s["tok_m2"][0]) / f, 5),
+        "mean_verify_window_mode0": round(float(s["v_m0"][0]) / f, 4),
+        "mean_verify_window_mode2": round(float(s["v_m2"][0]) / f, 4),
+        "est_tok_per_ms_b8": round(float(s["tok_b8"][0]) / max(1e-9, float(s["ms_b8"][0])), 6),
+        "est_tok_per_ms_mode0": round(float(s["tok_m0"][0]) / max(1e-9, float(s["ms_m0"][0])), 6),
+        "est_tok_per_ms_mode2": round(float(s["tok_m2"][0]) / max(1e-9, float(s["ms_m2"][0])), 6),
+        "accept_len_hist": [int(x) for x in s["accept_hist"]],
+        "sequences": int(s["seqs"][0]),
+        "anchors": int(s["anchors"][0]),
+    }
+    out["score"] = round((out["tok_per_round_b8"] + out["tok_per_round_mode0"] + out["tok_per_round_mode2"]) / 3.0, 5)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Distributed helpers (torchrun). Gradients are all-reduced explicitly: the chunked-vocab loss runs
+# several backward passes per sequence (detached-leaf replay), which DDP's reducer does not support.
+# ---------------------------------------------------------------------------
+@dataclass
+class DistCtx:
+    rank: int = 0
+    world: int = 1
+    local_rank: int = 0
+    device: Any = None
+
+    @property
+    def is_main(self) -> bool:
+        return self.rank == 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.world > 1
+
+
+def init_distributed(args: argparse.Namespace) -> DistCtx:
+    import datetime
+
+    torch, _, _ = _import_torch()
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    want_cpu = bool(args.device) and args.device.startswith("cpu")
+    if world <= 1:
+        dev = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+        return DistCtx(0, 1, 0, dev)
+    import torch.distributed as dist
+
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if torch.cuda.is_available() and not want_cpu:
+        torch.cuda.set_device(local_rank)
+        dev = torch.device("cuda", local_rank)
+        backend = "nccl"
+    else:
+        dev = torch.device("cpu")
+        backend = "gloo"
+    dist.init_process_group(backend=backend, timeout=datetime.timedelta(minutes=args.dist_timeout_min))
+    # Fail fast on a broken interconnect instead of hanging inside the first gradient all-reduce.
+    probe = torch.ones(1, device=dev)
+    dist.all_reduce(probe)
+    if int(probe.item()) != world:
+        raise RuntimeError(f"all_reduce probe returned {probe.item()} != world_size {world}")
+    return DistCtx(rank, world, local_rank, dev)
+
+
+def run_validation(comp: dict[str, Any], model: Any, val_entries: list[SeqIndexEntry], index: ShardIndex,
+                   embed_w: Any, lm_head_w: Any, ctx: DistCtx, args: argparse.Namespace, *, nvfp4: bool) -> dict[str, Any]:
+    """Held-out greedy validation of `model` (an eval copy; NVFP4 4/6 fake-quant when nvfp4=True).
+
+    Each rank scores val_entries[rank::world]; the sums are all-reduced so every rank returns the same dict.
+    """
+    torch, _, F = _import_torch()
+    device = ctx.device
+    cost = {"verify_fixed_ms": args.sim_verify_fixed_ms, "draft_overhead_ms": args.sim_draft_overhead_ms,
+            "verify_var_ms": args.sim_verify_var_ms}
+    model.eval()
+    model.set_nvfp4_qat(bool(nvfp4), skip_sensitive=False)  # the runtime packs every drafter linear to NVFP4
+    sums = new_val_sums()
+    k = model.cfg.selector_top_k
+    use_amp = device.type == "cuda" and not args.no_bf16_amp
+    amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if use_amp else contextlib.nullcontext
+    with torch.no_grad():
+        for e in val_entries[ctx.rank::ctx.world]:
+            seq = read_indexed_sequence(index, e)
+            scored = np.flatnonzero(seq.scored_mask)
+            pos_to_hid = np.full(seq.seq_len, -1, dtype=np.int64)
+            pos_to_hid[scored] = np.arange(scored.size)
+            min_a = max(1, seq.tap_span_start)
+            cand_a = scored[(scored >= min_a) & (scored + VAL_SLOTS < seq.seq_len)]
+            if cand_a.size == 0:
+                continue
+            win = cand_a[:, None] + np.arange(VAL_SLOTS)[None, :]
+            cand_a = cand_a[np.all(pos_to_hid[win] >= 0, axis=1)]
+            if cand_a.size == 0:
+                continue
+            rng = np.random.default_rng([int(args.seed), 7, int(seq.seq_id)])
+            if cand_a.size > args.val_anchors:
+                cand_a = np.sort(rng.choice(cand_a, size=args.val_anchors, replace=False))
+            ctx_len = int(cand_a.max()) - seq.tap_span_start
+            if ctx_len <= 0 or ctx_len > seq.tap_span_len:
+                continue
+            taps_t = comp["seq_taps_to_device"](seq, ctx_len, device)
+            ids_t = torch.from_numpy(seq.token_ids).to(device=device, dtype=torch.long)
+            a_t = torch.from_numpy(cand_a).to(device=device, dtype=torch.long)
+            with amp_ctx():
+                context = model.encode_context(taps_t, start=seq.tap_span_start)
+                h_all = model.draft_hidden(context, ids_t[a_t], a_t, embed_w, start=seq.tap_span_start).float()
+            hid_idx = torch.from_numpy(pos_to_hid[cand_a[:, None] + np.arange(VAL_SLOTS)[None, :]]).to(device)
+            hid_t = torch.from_numpy(seq.final_hidden_f32).to(device=device, dtype=torch.float32)
+            A = int(cand_a.size)
+            drafted = np.zeros((A, VAL_SLOTS), dtype=np.int64)
+            target = np.zeros((A, VAL_SLOTS), dtype=np.int64)
+            probs = np.zeros((A, VAL_SLOTS), dtype=np.float64)
+            conf = np.zeros((A, VAL_SLOTS), dtype=np.float64)
+            lm = lm_head_w if lm_head_w.device.type == "cuda" else lm_head_w.float()
+            for a0 in range(0, A, 64):
+                a1 = min(A, a0 + 64)
+                prev = ids_t[a_t[a0:a1]]
+                for j in range(VAL_SLOTS):
+                    h = h_all[a0:a1, j]
+                    tgt_h = hid_t[hid_idx[a0:a1, j]]
+                    if lm.device.type == "cuda":
+                        lq = F.linear(h.to(torch.bfloat16), lm).float()
+                        lp = F.linear(tgt_h.to(torch.bfloat16), lm).float()
+                    else:
+                        lq = F.linear(h, lm)
+                        lp = F.linear(tgt_h, lm)
+                    logq = F.log_softmax(lq, dim=-1)
+                    cand_lp, cand = logq.topk(k, dim=-1)
+                    score = model.candidate_selector.score(cand, cand_lp, h, prev)
+                    best = score.argmax(dim=-1)
+                    tok = cand.gather(1, best[:, None])[:, 0]
+                    drafted[a0:a1, j] = tok.cpu().numpy()
+                    target[a0:a1, j] = lp.argmax(dim=-1).cpu().numpy()
+                    probs[a0:a1, j] = cand_lp.gather(1, best[:, None])[:, 0].exp().cpu().numpy()
+                    conf[a0:a1, j] = F.softmax(score.float(), dim=-1).max(dim=-1).values.cpu().numpy()
+                    prev = tok
+            block_tokens = seq.token_ids[cand_a[:, None] + 1 + np.arange(VAL_SLOTS)[None, :]].astype(np.int64)
+            accumulate_val_block(sums, drafted, target, block_tokens, probs, conf, cost, args.sim_trim_tau)
+            sums["seqs"] += 1.0
+    model.set_nvfp4_qat(False)
+    if ctx.enabled:
+        import torch.distributed as dist
+
+        keys = sorted(sums)
+        flat = torch.from_numpy(np.concatenate([sums[kk].ravel() for kk in keys]).astype(np.float64)).to(device)
+        dist.all_reduce(flat)
+        flat_np = flat.cpu().numpy()
+        off = 0
+        for kk in keys:
+            n = sums[kk].size
+            sums[kk] = flat_np[off:off + n].reshape(sums[kk].shape)
+            off += n
+    out = finalize_val_sums(sums)
+    out["nvfp4_fake_quant"] = bool(nvfp4)
+    return out
+
+
 def train_main(args: argparse.Namespace) -> int:
     torch, nn, _ = _import_torch()
     from safetensors.torch import load_file  # type: ignore
+
+    ctx = init_distributed(args)
+    device = ctx.device
+    if ctx.enabled:
+        import torch.distributed as dist
+    else:
+        dist = None
+
+    def log(msg: str) -> None:
+        if ctx.is_main:
+            print(f"[dflash2-local] {msg}", flush=True)
 
     comp = build_torch_components()
     DFlash2Config = comp["DFlash2Config"]
     DFlash2DraftModel = comp["DFlash2DraftModel"]
     ModelEMA = comp["ModelEMA"]
     save_bf16_checkpoint = comp["save_bf16_checkpoint"]
-    load_embed_tokens_from_base = comp["load_embed_tokens_from_base"]
-    load_lm_head_bf16 = comp["load_lm_head_bf16"]
     sequence_step_backward = comp["sequence_step_backward"]
 
-    device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    shard_dirs: list[Path] = list(args.shards_dir)
+    provenance = collect_shard_provenance(shard_dirs, expect_lora_sha256=args.expect_lora_sha256,
+                                          allow_no_lora=args.allow_no_lora, expect_kv_mode=args.expect_kv_mode)
+    parity = inspect_shards_provenance(shard_dirs[0], require_parity_pass=args.require_parity_receipt,
+                                       parity_report_path=args.parity_report)
+    provenance["parity"] = {k: parity[k] for k in ("parity_passed", "parity_report_path", "parity_kld_mean",
+                                                    "parity_gate_mode")}
+
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
     cfg = DFlash2Config.from_dir(args.init_drafter)
+    index = build_sequence_index(shard_dirs, cfg.target_layer_ids, cfg.hidden_size)
+    train_entries, val_entries = split_train_val(index.entries, args.val_frac, args.val_max_seqs)
+    if not train_entries:
+        raise ValueError("no trainable sequences after the held-out split")
+
+    if args.global_batch % ctx.world != 0:
+        raise ValueError(f"--global-batch {args.global_batch} must be a multiple of world_size {ctx.world}")
+    accum = args.global_batch // ctx.world
+    from torch.utils.data.distributed import DistributedSampler  # type: ignore
+
+    sampler = DistributedSampler(range(len(train_entries)), num_replicas=ctx.world, rank=ctx.rank,
+                                 shuffle=True, seed=args.seed, drop_last=True)
+    per_rank = len(sampler)
+    steps_per_epoch = per_rank // accum
+    if steps_per_epoch < 1:
+        raise ValueError(f"{len(train_entries)} train sequences < one global batch of {args.global_batch}")
+    total_steps = max(1, int(round(steps_per_epoch * args.epochs)))
+    if args.max_steps > 0:
+        total_steps = min(total_steps, args.max_steps)
+    qat_steps_planned = int(round(total_steps * args.qat_frac)) if args.qat_frac > 0.0 else 0
+    if args.qat_frac > 0.0 and qat_steps_planned < 1:
+        qat_steps_planned = 1
+    qat_start_step = total_steps - qat_steps_planned
+    warmup_steps = max(1, int(round(total_steps * args.warmup_frac)))
+    val_every = max(1, int(round(total_steps * args.val_every_frac))) if args.val_every_frac > 0.0 else 0
+
     model = DFlash2DraftModel(cfg).to(device=device, dtype=torch.float32)
     init_sd = load_file(str(args.init_drafter / "model.safetensors"))
     model.load_state_dict({k: v.to(device=device, dtype=torch.float32) for k, v in init_sd.items()}, strict=True)
-    init_params = {n: p.detach().clone() for n, p in model.named_parameters()} if args.anchor_pull > 0.0 else {}
+    if ctx.enabled:
+        for p in model.parameters():
+            dist.broadcast(p.data, src=0)
+    eval_model = DFlash2DraftModel(cfg).to(device=device, dtype=torch.float32)
+    init_params = (
+        {n: p.detach().clone() for n, p in model.named_parameters() if classify_param_group(n) == "decay"}
+        if args.anchor_pull > 0.0 else {}
+    )
+    embed_w = comp["load_embed_tokens_from_base"](args.base_model, cfg.vocab_size, cfg.hidden_size).to(device)
+    expect_lm_bytes = cfg.vocab_size * cfg.hidden_size * 2
+    if args.lm_head.stat().st_size != expect_lm_bytes:
+        raise ValueError(f"{args.lm_head}: {args.lm_head.stat().st_size} bytes != vocab*hidden*2 = {expect_lm_bytes}")
+    lm_head_w = comp["load_lm_head_bf16"](args.lm_head, cfg.vocab_size, cfg.hidden_size, device)
 
-    embed_w = load_embed_tokens_from_base(args.base_model, cfg.vocab_size, cfg.hidden_size).to(device)
-    lm_head_w = load_lm_head_bf16(args.lm_head, cfg.vocab_size, cfg.hidden_size, device)
-    shard_files = list_shard_files(args.shards_dir)
-
-    # Validate every shard up front (flags, exact ordered tap IDs, hidden size) and count sequences
-    # for exact epoch/step progress scheduling.
-    total_seqs = 0
-    for sp in shard_files:
-        with sp.open("rb") as fh:
-            u = struct.unpack(SHARD_HEADER_FMT, fh.read(SHARD_HEADER_SIZE))
-        if u[0] != SHARD_MAGIC or u[1] != SHARD_VERSION:
-            raise ValueError(f"{sp}: invalid magic/version {u[0]!r}/{u[1]}")
-        validate_training_shard_header(sp, int(u[2]), list(u[5 : 5 + u[4]]), cfg.target_layer_ids)
-        if int(u[3]) != cfg.hidden_size:
-            raise ValueError(f"{sp}: hidden_size {u[3]} != drafter hidden_size {cfg.hidden_size}")
-        total_seqs += int(u[13])
-    assert total_seqs > 0, "0 sequences in shards"
-
-    steps_per_epoch = max(1, math.ceil(total_seqs / args.grad_accum))
-    total_steps = max(1, int(round(steps_per_epoch * args.epochs)))
-    qat_start_step = int(round(steps_per_epoch * args.qat_start_epoch))
-    warmup_steps = max(1, int(round(total_steps * args.warmup_frac)))
-
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    param_groups = comp["build_adamw_param_groups"](model, lr=args.lr, weight_decay=args.weight_decay,
+                                                    codebook_lr_scale=args.codebook_lr_scale)
+    opt = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
+    params = [p for p in model.parameters()]
+    if ctx.is_main:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+    if ctx.enabled:
+        dist.barrier()
     metrics_path = args.out_dir / "metrics.jsonl"
+    cfg_path = args.init_drafter / "config.json"
 
-    rng = np.random.default_rng(args.seed)
-    ema = None
+    ema = ModelEMA(model, decay=args.ema_decay)
     qat_active = False
-    pre_qat_saved = False
     global_step = 0
     qat_steps = 0
-    accum_count = 0
-    step_t0 = time.time()
-    opt.zero_grad(set_to_none=True)
+    exported: list[str] = []
+    val_history: list[dict[str, Any]] = []
+    val_named: dict[str, dict[str, Any]] = {}
+    stop_sig = [0]
 
-    print(
-        f"[dflash2-local] device={device} shards={len(shard_files)} seqs={total_seqs} "
-        f"epochs={args.epochs} total_steps={total_steps} qat_start_step={qat_start_step} (ep {args.qat_start_epoch})",
-        flush=True,
-    )
+    def _on_signal(signum, _frame):
+        stop_sig[0] = int(signum)
 
-    last_st: dict | None = None
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _on_signal)
 
-    def optimizer_step(n_accum: int, st: dict) -> None:
-        nonlocal global_step, qat_steps, accum_count, step_t0
-        # sequence_step_backward scaled every loss by 1/grad_accum; rescale a partial batch to a true mean.
-        if n_accum < args.grad_accum:
-            fix = float(args.grad_accum) / float(n_accum)
-            for p in model.parameters():
-                if p.grad is not None:
-                    p.grad.mul_(fix)
-        if args.anchor_pull > 0.0 and init_params:
-            pull_loss = torch.zeros((), device=device)
-            for name, p in model.named_parameters():
-                pull_loss = pull_loss + (p.float() - init_params[name]).square().sum()
-            (args.anchor_pull * 1e-4 * pull_loss).backward()
+    run_cfg = {
+        "world_size": ctx.world, "global_batch": args.global_batch, "grad_accum_per_rank": accum,
+        "train_sequences": len(train_entries), "val_sequences": len(val_entries),
+        "steps_per_epoch": steps_per_epoch, "total_steps": total_steps, "warmup_steps": warmup_steps,
+        "qat_start_step": qat_start_step, "qat_steps_planned": qat_steps_planned, "val_every": val_every,
+        "lr": args.lr, "qat_lr_start": args.qat_lr_start, "qat_lr_end": args.qat_lr_end,
+        "slot_gamma": args.slot_gamma, "eal_weight": args.eal_weight, "eal_warmup_frac": args.eal_warmup_frac,
+        "selector_weight": args.selector_weight, "anchor_pull": args.anchor_pull, "ema_decay": args.ema_decay,
+        "anchors_per_chunk": anchors_per_chunk_for(args.loss_chunk, cfg.block_size),
+        "max_anchors": args.max_anchors, "chain_anchor_frac": args.chain_anchor_frac,
+        "pred_sample_prob": args.pred_sample_prob, "bf16_amp": not args.no_bf16_amp, "seed": args.seed,
+    }
+    log(f"device={device} world={ctx.world} run={json.dumps(run_cfg)}")
 
-        if not qat_active:
-            if global_step < warmup_steps:
-                lr_now = args.lr * float(global_step + 1) / float(warmup_steps)
-            else:
-                prog = (global_step - warmup_steps) / max(1, qat_start_step - warmup_steps)
-                lr_now = cosine_lr(prog, args.lr, args.qat_lr_start)
-        else:
-            prog = (global_step - qat_start_step) / max(1, total_steps - qat_start_step)
-            lr_now = cosine_lr(prog, args.qat_lr_start, args.qat_lr_end)
+    def validate(label: str, state: dict[str, Any] | None, *, nvfp4: bool = True) -> dict[str, Any]:
+        if not val_entries:
+            return {}
+        src = state if state is not None else model.state_dict()
+        eval_model.load_state_dict({k: v.to(device=device, dtype=torch.float32) for k, v in src.items()}, strict=True)
+        t0 = time.time()
+        res = run_validation(comp, eval_model, val_entries, index, embed_w, lm_head_w, ctx, args, nvfp4=nvfp4)
+        res.update({"label": label, "step": global_step, "qat_active": qat_active, "sec": round(time.time() - t0, 1)})
+        if ctx.is_main:
+            print(f"[dflash2-local][val] {label} step={global_step} score={res['score']} "
+                  f"b8={res['tok_per_round_b8']} m0={res['tok_per_round_mode0']} m2={res['tok_per_round_mode2']} "
+                  f"slot_acc={res['slot_cond_greedy_acc']} deep5-7={res['deep_slots_5_7_acc']} "
+                  f"cal_gap={res['slot_calibration_gap']}", flush=True)
+            with (args.out_dir / "val_history.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(res) + "\n")
+        return res
+
+    def save(state: dict[str, Any], name: str, meta: dict[str, Any]) -> None:
+        if ctx.is_main:
+            meta = {**meta, "step": global_step, "qat_active": qat_active, "qat_steps": qat_steps,
+                    "lora_sha256": provenance["lora_sha256"], "kv_mode": provenance["kv_mode"]}
+            save_bf16_checkpoint(state, cfg_path, args.out_dir / name, cfg.num_hidden_layers, metadata=meta)
+            print(f"[dflash2-local] saved {name} (step {global_step})", flush=True)
+        exported.append(name)
+        if ctx.enabled:
+            dist.barrier()
+
+    def write_manifest(*, interrupted: bool) -> None:
+        if not ctx.is_main:
+            return
+        payload = {
+            "format": "extensa_dflash2_train_manifest_v3",
+            "shards_dirs": [str(d) for d in shard_dirs], "lm_head": str(args.lm_head),
+            "base_model": str(args.base_model), "init_drafter": str(args.init_drafter),
+            "provenance": provenance, "run": run_cfg, "optimizer_steps": global_step, "qat_steps": qat_steps,
+            "qat_active": qat_active, "interrupted": interrupted, "checkpoints": sorted(set(exported)),
+        }
+        tmp_p = args.out_dir / f".manifest.json.tmp.{os.getpid()}"
+        tmp_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_p, args.out_dir / "manifest.json")
+
+    def all_reduce_step(stats: dict[str, float], contrib: int, stop: int) -> tuple[dict[str, float], int, int]:
+        keys = sorted(stats)
+        vec = torch.tensor([stats[k] for k in keys] + [float(contrib), float(stop)], dtype=torch.float64, device=device)
+        # Materialize missing grads on every rank (and in single-process runs) so AdamW treats params
+        # identically regardless of world size, then sum gradients across ranks.
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        if ctx.enabled:
+            dist.all_reduce(vec)
+            for p in params:
+                dist.all_reduce(p.grad)
+        vals = vec.tolist()
+        return dict(zip(keys, vals[:-2])), int(round(vals[-2])), int(round(vals[-1]))
+
+    def do_optimizer_step(n_contrib: int) -> tuple[float, float]:
+        lr_now = lr_at_step(global_step, total_steps=total_steps, warmup_steps=warmup_steps,
+                            qat_start_step=qat_start_step, lr=args.lr, qat_lr_start=args.qat_lr_start,
+                            qat_lr_end=args.qat_lr_end)
         for pg in opt.param_groups:
-            pg["lr"] = lr_now
-
-        grad_norm = float(nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item())
+            pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
+        for p in params:
+            if p.grad is not None:
+                p.grad.div_(float(n_contrib))
+        grad_norm = float(nn.utils.clip_grad_norm_(params, args.grad_clip).item())
         opt.step()
+        comp["apply_proximal_anchor_decay"](model, init_params, lr_now, args.anchor_pull)
         opt.zero_grad(set_to_none=True)
-        if ema is not None:
-            ema.update(model)
+        ema.update(model)
+        return lr_now, grad_norm
 
-        global_step += 1
-        if qat_active:
-            qat_steps += 1
-        accum_count = 0
-        if global_step % args.log_every == 0 or global_step == total_steps:
-            dt = time.time() - step_t0
-            step_t0 = time.time()
-            w_den = max(1e-6, st["w"])
-            rec = {
-                "step": global_step,
-                "epoch": round(global_step / steps_per_epoch, 4),
-                "qat": int(qat_active),
-                "lr": lr_now,
-                "grad_norm": grad_norm,
-                "kl_07": st["kl_07"] / w_den,
-                "kl_10": st["kl_10"] / w_den,
-                "ce": st["ce"] / w_den,
-                "sel_kl": st["sel_kl"] / w_den,
-                "sec": round(dt, 2),
-            }
-            with metrics_path.open("a", encoding="utf-8") as mf:
-                mf.write(json.dumps(rec) + "\n")
-            print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+    from concurrent.futures import ThreadPoolExecutor
 
-    n_full_epochs = math.ceil(args.epochs)
-    for ep in range(n_full_epochs):
-        order = list(shard_files)
-        rng.shuffle(order)
-        for sp in order:
-            for seq in iter_shard_sequences(sp, cfg.target_layer_ids):
+    pool = ThreadPoolExecutor(max_workers=max(1, args.prefetch))
+    exit_code = 0
+    try:
+        val_named["step0_init"] = validate("step0_init", None)
+        step_t0 = time.time()
+        done = False
+        epoch = 0
+        while not done:
+            sampler.set_epoch(epoch)
+            order = list(sampler)[: steps_per_epoch * accum]
+            futures = [pool.submit(read_indexed_sequence, index, train_entries[i]) for i in order[: args.prefetch * 2]]
+            nxt = len(futures)
+            for local_step in range(steps_per_epoch):
                 if global_step >= total_steps:
+                    done = True
                     break
-                # Pre-QAT snapshot + transition into NVFP4 4/6 QAT STE + EMA
-                if not qat_active and global_step >= qat_start_step and args.qat_start_epoch < args.epochs:
-                    if not pre_qat_saved:
-                        pre_dir = args.out_dir / "ckpt-pre-qat"
-                        save_bf16_checkpoint(
-                            model.state_dict(), args.init_drafter / "config.json", pre_dir, cfg.num_hidden_layers
-                        )
-                        print(f"[dflash2-local] saved pre-QAT BF16 snapshot -> {pre_dir}", flush=True)
-                        pre_qat_saved = True
+                if not qat_active and qat_steps_planned > 0 and global_step >= qat_start_step:
+                    save(ema.export_state_dict_bf16(), "ckpt-pre-qat", {"reason": "pre_qat_ema"})
+                    val_named["bf16_pre_qat_ema"] = validate("bf16_pre_qat_ema", ema.shadow)
                     n_qat = model.set_nvfp4_qat(True, skip_sensitive=args.qat_skip_sensitive)
                     ema = ModelEMA(model, decay=args.ema_decay)
                     qat_active = True
-                    print(
-                        f"[dflash2-local] enabled NVFP4 4/6 QAT STE on {n_qat} linear matrices + EMA(decay={args.ema_decay})",
-                        flush=True,
+                    log(f"enabled NVFP4 4/6 QAT STE on {n_qat} linears at step {global_step} (fresh QAT EMA)")
+                acc = new_accum_stats()
+                contrib = 0
+                for m in range(accum):
+                    seq = futures[local_step * accum + m].result()
+                    futures[local_step * accum + m] = None
+                    if nxt < len(order):
+                        futures.append(pool.submit(read_indexed_sequence, index, train_entries[order[nxt]]))
+                        nxt += 1
+                    rng = np.random.default_rng([int(args.seed), int(epoch), int(seq.seq_id)])
+                    gen = torch.Generator(device=device)
+                    gen.manual_seed(int(rng.integers(0, 2**62)))
+                    eal_w = anneal_eal_weight(global_step, total_steps, args.eal_weight, args.eal_warmup_frac)
+                    st = sequence_step_backward(
+                        model, seq, embed_w, lm_head_w, device, args.max_anchors, args.slot_gamma,
+                        args.selector_weight, args.loss_chunk, 1.0, rng, eal_weight=eal_w,
+                        chain_anchor_frac=args.chain_anchor_frac, pred_sample_prob=args.pred_sample_prob,
+                        bf16_amp=not args.no_bf16_amp, torch_gen=gen,
                     )
+                    if st["rows"] > 0:
+                        contrib += 1
+                        merge_accum_stats(acc, st)
+                acc_g, n_contrib, n_stop = all_reduce_step(acc, contrib, stop_sig[0])
+                if n_contrib > 0:
+                    lr_now, grad_norm = do_optimizer_step(n_contrib)
+                else:
+                    opt.zero_grad(set_to_none=True)
+                    lr_now, grad_norm = 0.0, 0.0
+                    log(f"step {global_step}: no sequence produced loss rows on any rank; skipped update")
+                global_step += 1
+                if qat_active:
+                    qat_steps += 1
+                if ctx.is_main and (global_step % args.log_every == 0 or global_step == total_steps):
+                    w_den = max(1e-6, acc_g["w"])
+                    a_den = max(1.0, acc_g["anchors"])
+                    rec = {"step": global_step, "epoch": round(global_step / steps_per_epoch, 4), "qat": int(qat_active),
+                           "lr": lr_now, "grad_norm": grad_norm, "seqs": n_contrib, "rows": int(acc_g["rows"]),
+                           "kl_07": acc_g["kl_07"] / w_den, "kl_10": acc_g["kl_10"] / w_den, "ce": acc_g["ce"] / w_den,
+                           "sel_kl": acc_g["sel_kl"] / w_den, "eal_wtv": acc_g["eal_wtv"] / a_den,
+                           "eal_greedy": acc_g["eal_greedy"] / a_den, "sec": round(time.time() - step_t0, 2)}
+                    step_t0 = time.time()
+                    with metrics_path.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(rec) + "\n")
+                    print(f"[step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+                if n_stop:
+                    raise KeyboardInterrupt
+                if args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
+                    save(ema.export_state_dict_bf16(), "ckpt-latest", {"reason": "periodic_ema"})
+                if val_every and global_step % val_every == 0 and global_step < total_steps:
+                    val_history.append(validate(f"ema@{global_step}", ema.shadow))
+            epoch += 1
+            if global_step >= total_steps or epoch >= math.ceil(args.epochs) + 1:
+                done = True
 
-                st = sequence_step_backward(
-                    model,
-                    seq,
-                    embed_w,
-                    lm_head_w,
-                    device,
-                    args.max_anchors,
-                    args.gamma,
-                    args.selector_weight,
-                    args.loss_chunk,
-                    float(args.grad_accum),
-                    rng,
-                )
-                if st["rows"] <= 0:
-                    continue
-                accum_count += 1
-                last_st = st
-                if accum_count >= args.grad_accum:
-                    optimizer_step(accum_count, st)
-            if global_step >= total_steps:
-                break
-        # Flush the epoch's partial accumulation instead of silently dropping it.
-        if accum_count > 0 and global_step < total_steps:
-            optimizer_step(accum_count, last_st)
-
-    if global_step == 0:
-        raise RuntimeError(
-            "training made zero optimizer updates (no sequence produced loss rows); refusing to export unchanged weights"
-        )
-    if qat_active and qat_steps == 0:
-        raise RuntimeError("QAT was enabled but made zero QAT optimizer updates; refusing to export")
-    print(f"[dflash2-local] optimizer updates={global_step} (QAT updates={qat_steps})", flush=True)
-    (args.out_dir / "train_summary.json").write_text(
-        json.dumps({"optimizer_steps": global_step, "qat_steps": qat_steps, "planned_steps": total_steps,
-                    "sequences": total_seqs, "qat_active": qat_active}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-    final_dir = args.out_dir / ("ckpt-qat-final" if qat_active else "ckpt-final")
-    save_bf16_checkpoint(model.state_dict(), args.init_drafter / "config.json", final_dir, cfg.num_hidden_layers)
-    print(f"[dflash2-local] exported final checkpoint -> {final_dir}", flush=True)
-    if ema is not None:
-        ema_dir = args.out_dir / "ckpt-qat-ema"
-        save_bf16_checkpoint(
-            ema.export_state_dict_bf16(), args.init_drafter / "config.json", ema_dir, cfg.num_hidden_layers
-        )
-        print(f"[dflash2-local] exported EMA QAT checkpoint -> {ema_dir}", flush=True)
-    return 0
+        if global_step == 0:
+            raise RuntimeError("training made zero optimizer updates; refusing to export unchanged weights")
+        if qat_steps_planned > 0 and qat_steps == 0:
+            raise RuntimeError("QAT was planned but made zero QAT updates; refusing to export")
+        save(model.state_dict(), "ckpt-final", {"reason": "final"})
+        save(ema.export_state_dict_bf16(), "ckpt-ema", {"reason": "final_ema"})
+        final_label = "qat_final" if qat_active else "bf16_final"
+        val_named[final_label] = validate(final_label, model.state_dict())
+        val_named[final_label + "_ema"] = validate(final_label + "_ema", ema.shadow)
+        if ctx.is_main:
+            ckpt_of = {"step0_init": str(args.init_drafter), "bf16_pre_qat_ema": str(args.out_dir / "ckpt-pre-qat"),
+                       final_label: str(args.out_dir / "ckpt-final"),
+                       final_label + "_ema": str(args.out_dir / "ckpt-ema")}
+            cands = {k: v for k, v in val_named.items() if v and k != "step0_init"}
+            winner = max(cands, key=lambda k: cands[k]["score"]) if cands else None
+            base = val_named.get("step0_init") or {}
+            summary = {
+                "format": "extensa_dflash2_val_summary_v1",
+                "metric_note": "greedy T=0 held-out simulation under NVFP4 4/6 fake quant; score = mean of "
+                               "tok/round at fixed B=8, mode 0 (cost-model window) and mode 2 (causal trim)",
+                "lora_sha256": provenance["lora_sha256"], "kv_mode": provenance["kv_mode"],
+                "val_sequences": len(val_entries), "results": val_named, "checkpoints": ckpt_of,
+                "winner": winner, "winner_checkpoint": ckpt_of.get(winner) if winner else None,
+                "winner_delta_vs_step0": (
+                    {k: round(cands[winner][k] - base[k], 5) for k in
+                     ("score", "tok_per_round_b8", "tok_per_round_mode0", "tok_per_round_mode2", "deep_slots_5_7_acc")}
+                    if winner and base else None),
+                "qat_helped": (
+                    None if "bf16_pre_qat_ema" not in cands or "qat_final_ema" not in cands
+                    else bool(cands["qat_final_ema"]["score"] > cands["bf16_pre_qat_ema"]["score"])),
+                "history": val_history,
+            }
+            tmp_p = args.out_dir / f".val_summary.json.tmp.{os.getpid()}"
+            tmp_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_p, args.out_dir / "val_summary.json")
+            print(f"[dflash2-local] val_summary.json: winner={winner} -> {summary['winner_checkpoint']} "
+                  f"delta={summary['winner_delta_vs_step0']} qat_helped={summary['qat_helped']}", flush=True)
+        write_manifest(interrupted=False)
+    except KeyboardInterrupt:
+        save(ema.export_state_dict_bf16(), "ckpt-interrupt", {"reason": "signal_interrupt", "signal": stop_sig[0]})
+        write_manifest(interrupted=True)
+        log(f"stopped by signal {stop_sig[0]} at step {global_step}; EMA saved to ckpt-interrupt")
+        exit_code = 128 + (stop_sig[0] or signal.SIGINT)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        if ctx.enabled and exit_code == 0:
+            dist.barrier()
+            dist.destroy_process_group()
+    return exit_code
 
 
 def _write_test_shard(path: Path, H: int, layers: list[int], tap_fp8: bool, rng: np.random.Generator) -> ShardSequence:
@@ -1178,24 +2272,52 @@ def self_test() -> int:
         q_rel = np.linalg.norm(w_q[1:] - w_np[1:]) / np.linalg.norm(w_np[1:])
         assert q_rel < 0.12, f"NVFP4 4/6 relative error too high: {q_rel}"
 
-        # 4. Multi-temperature distillation loss math check
+        # 4. Multi-temperature distillation + Dual-Target WTV/EAL + whole-anchor chunking + param groups check
         logits_p = rng.standard_normal((8, 128)).astype(np.float32) * 2.0
         cand = np.argsort(-logits_p, axis=-1)[:, :16]
         rows_i = np.arange(8)[:, None]
-        # Identical q == p -> KL(0.7) == 0, KL(1.0) == 0, soft_sel_KL == 0
         exact_zero = multi_temp_distill_loss_np(logits_p, logits_p, logits_p[rows_i, cand], cand)
         assert exact_zero["kl_07"] < 1e-10 and exact_zero["kl_10"] < 1e-10 and exact_zero["sel_kl"] < 1e-10, exact_zero
         assert exact_zero["ce"] > 0.0
         shifted = multi_temp_distill_loss_np(logits_p, logits_p + rng.standard_normal(logits_p.shape) * 0.5, logits_p[rows_i, cand], cand)
         assert shifted["kl_07"] > 0.0 and shifted["kl_10"] > 0.0 and shifted["total"] > exact_zero["total"], shifted
 
-        # 5. Full PyTorch STE + DFlash2 model + 81-tensor export check (when torch is installed)
+        # Whole-anchor chunking (512 // 7 == 73), WTV+EAL exactness & chunk-invariance, contiguous cumprod masking
+        assert anchors_per_chunk_for(512, 8) == 73
+        lp_blk = rng.standard_normal((10, 7, 64)).astype(np.float32) * 2.0
+        lq_blk = lp_blk + rng.standard_normal((10, 7, 64)).astype(np.float32) * 0.35
+        vm_blk = np.ones((10, 7), dtype=bool)
+        vm_blk[2, 3] = False  # gap at slot 3 -> cumprod must mask slots 3..6!
+        vm_blk[5, 5:] = False
+        r_c512 = dual_target_wtv_eal_loss_np(lp_blk, lq_blk, vm_blk, loss_chunk=512)
+        r_c14 = dual_target_wtv_eal_loss_np(lp_blk, lq_blk, vm_blk, loss_chunk=14)
+        assert abs(r_c512["total"] - r_c14["total"]) < 1e-10, (r_c512, r_c14)
+        assert abs(r_c512["eal_wtv"] - r_c14["eal_wtv"]) < 1e-10, (r_c512, r_c14)
+        r_id = dual_target_wtv_eal_loss_np(lp_blk, lp_blk, vm_blk, loss_chunk=512)
+        assert abs(r_id["eal_stoch"] - 1.0) < 1e-10 and r_id["eal_wtv"] < r_c512["eal_wtv"], (r_id, r_c512)
+
+        # Param group split check across all 81 tensor names
+        grp_counts = {"decay": 0, "no_decay": 0, "codebooks": 0}
+        for n in names_81:
+            grp_counts[classify_param_group(n)] += 1
+        assert grp_counts == {"decay": 47, "no_decay": 32, "codebooks": 2}, grp_counts
+
+        # TVP lambda_eal annealing & consecutive-block anchor chains
+        assert anneal_eal_weight(0, 100, 1.5, 0.2) == 0.0
+        assert abs(anneal_eal_weight(10, 100, 1.5, 0.2) - 0.75) < 1e-12
+        assert abs(anneal_eal_weight(20, 100, 1.5, 0.2) - 1.5) < 1e-12
+        assert abs(anneal_eal_weight(0, 100, 1.5, 0.0) - 1.5) < 1e-12
+        va = np.arange(10, 400, dtype=np.int64)
+        ch = sample_anchors(va, 64, rng, block_size=8, chain_frac=0.5)
+        assert ch.size == 64 and np.all(np.diff(ch) > 0)
+
+        # 5. Full PyTorch STE + DFlash2 model + WTV/EAL + param groups + 81-tensor export check (when torch is installed)
         try:
             torch, _, _ = _import_torch()
         except ImportError:
             print(
-                "PASS: train_dflash2_local --self-test (NumPy mode: 81-tensor schema, EXTHID01 BF16/FP8 round-trip, "
-                "NVFP4 4/6 quantizer, multi-temp + soft-selector loss; PyTorch not installed in this Python env)"
+                "PASS: train_dflash2_local --self-test (NumPy mode: 81-tensor schema, param groups, EXTHID01 BF16/FP8 round-trip, "
+                "NVFP4 4/6 quantizer, whole-anchor WTV+EAL+TVP loss, anchor chains; PyTorch not installed in this Python env)"
             )
             return 0
 
@@ -1229,6 +2351,13 @@ def self_test() -> int:
         model = comp["DFlash2DraftModel"](tiny_cfg)
         sd_keys = set(model.state_dict().keys())
         assert len(sd_keys) == 81 and sd_keys == set(names_81), f"model keys mismatch: {len(sd_keys)}"
+        pgs = comp["build_adamw_param_groups"](model, lr=4e-5, weight_decay=0.01, codebook_lr_scale=0.25)
+        pg_map = {g["group_name"]: g for g in pgs}
+        assert len(pg_map["decay"]["params"]) == 47 and pg_map["decay"]["weight_decay"] == 0.01
+        assert len(pg_map["no_decay"]["params"]) == 32 and pg_map["no_decay"]["weight_decay"] == 0.0
+        assert len(pg_map["codebooks"]["params"]) == 2 and pg_map["codebooks"]["weight_decay"] == 0.0
+        assert abs(pg_map["codebooks"]["lr_scale"] - 0.25) < 1e-12
+
         n_qat = model.set_nvfp4_qat(True)
         assert n_qat == 47, f"expected 47 NVFP4 linear matrices (fc + sel_h + 5*9), got {n_qat}"
 
@@ -1237,9 +2366,11 @@ def self_test() -> int:
         seq = list(iter_shard_sequences(tmp / "shard_fp8.bin"))[0]
         ema = comp["ModelEMA"](model, decay=0.99)
         st = comp["sequence_step_backward"](
-            model, seq, embed_w, lm_head_w, torch.device("cpu"), 8, 7.0, 1.0, 16, 1.0, rng
+            model, seq, embed_w, lm_head_w, torch.device("cpu"), 8, 7.0, 1.0, 14, 1.0, rng,
+            eal_weight=1.5, chain_anchor_frac=0.5, pred_sample_prob=0.25, bf16_amp=False,
         )
-        assert st["rows"] > 0 and math.isfinite(st["loss"]) and st["loss"] > 0.0, st
+        assert st["rows"] > 0 and math.isfinite(st["loss"]) and st["loss"] > 0.0 and math.isfinite(st["eal_wtv"]), st
+        assert any(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in model.parameters())
         ema.update(model)
         ema_bf16 = ema.export_state_dict_bf16()
         assert len(ema_bf16) == 81 and all(v.dtype == torch.bfloat16 for v in ema_bf16.values())
@@ -1261,51 +2392,338 @@ def self_test() -> int:
     return 0
 
 
-def main() -> int:
+def _write_smoke_shard(path: Path, seqs: list[dict[str, Any]], H: int, layers: list[int]) -> None:
+    """EXTHID01 writer for tests: seqs carry seq_id, token_ids, scored_mask, taps [L,T,H] f32, hid [S,H] f32."""
+    flags = FLAG_TAP_FP8 | FLAG_DETERMINISTIC_PREFILL
+    layers_pad = layers + [0] * (8 - len(layers))
+    finite_codes = np.array([i for i in range(256) if not math.isnan(float(FP8_E4M3_LUT[i]))], dtype=np.uint8)
+    finite_vals = FP8_E4M3_LUT[finite_codes]
+    order = np.argsort(finite_vals)
+    sv, scodes = finite_vals[order], finite_codes[order]
+    with path.open("wb") as fh:
+        fh.write(struct.pack(SHARD_HEADER_FMT, SHARD_MAGIC, SHARD_VERSION, flags, H, len(layers), *layers_pad,
+                             len(seqs), sum(len(s["token_ids"]) for s in seqs),
+                             sum(int(np.sum(s["scored_mask"])) for s in seqs)))
+        for s in seqs:
+            toks = np.asarray(s["token_ids"], dtype="<i4")
+            mask = np.asarray(s["scored_mask"], dtype=np.uint8)
+            taps = s["taps"]
+            n = toks.size
+            fh.write(struct.pack(SEQ_HEADER_FMT, s["seq_id"], n, 0, n, int(mask.sum()), 0, 0))
+            fh.write(toks.tobytes())
+            fh.write(mask.tobytes())
+            rmax = np.max(np.abs(taps), axis=-1)
+            sc = np.where(rmax > 0, np.maximum(rmax / FP8_E4M3_MAX, 1e-30), 1.0).astype(np.float32)
+            scaled = np.clip(taps / sc[..., None], -FP8_E4M3_MAX, FP8_E4M3_MAX).reshape(-1)
+            idx = np.searchsorted(sv, scaled)
+            hi = np.minimum(idx, len(sv) - 1)
+            lo = np.maximum(idx - 1, 0)
+            q = np.where(np.abs(sv[hi] - scaled) < np.abs(scaled - sv[lo]), scodes[hi], scodes[lo]).astype(np.uint8)
+            fh.write(q.tobytes())
+            fh.write(sc.astype("<f4").tobytes())
+            fh.write(f32_to_bf16_u16_np(s["hid"]).tobytes())
+
+
+def build_smoke_fixture(root: Path, *, lora_sha: str | None = "ab" * 32) -> dict[str, Any]:
+    """Tiny but complete trainer fixture: drafter dir, base-model embeds, lm_head, 2 dump dirs + manifests."""
+    torch, _, _ = _import_torch()
+    from safetensors.torch import save_file  # type: ignore
+
+    rng = np.random.default_rng(99)
+    H, V, layers = 64, 128, [19, 23, 27, 31, 35]
+    cfg_json = {
+        "hidden_size": H, "intermediate_size": 128, "num_hidden_layers": 5, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": 16, "vocab_size": V, "rms_norm_eps": 1e-6, "rope_theta": 1e7,
+        "sliding_window": 64, "is_causal": True,
+        "dflash_config": {"block_size": 8, "mask_token_id": V - 1, "conv_kernel_size": 2, "conv_group_size": 16,
+                          "selector_rank": 16, "selector_top_k": 8, "target_layer_ids": layers},
+    }
+    drafter = root / "init_drafter"
+    drafter.mkdir(parents=True)
+    (drafter / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+    comp = build_torch_components()
+    cfg = comp["DFlash2Config"].from_dir(drafter)
+    torch.manual_seed(5)
+    m = comp["DFlash2DraftModel"](cfg)
+    with torch.no_grad():
+        for n, p in m.named_parameters():
+            if "codebook" in n or "base_kernel" in n:
+                p.normal_(0.0, 0.05)
+    save_file({k: v.detach().to(torch.bfloat16).contiguous() for k, v in m.state_dict().items()},
+              str(drafter / "model.safetensors"))
+    base = root / "base"
+    base.mkdir()
+    embed = torch.randn(V, H, dtype=torch.float32) * 0.5
+    save_file({"model.language_model.embed_tokens.weight": embed.to(torch.bfloat16)}, str(base / "model-00001.safetensors"))
+    (base / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"model.language_model.embed_tokens.weight": "model-00001.safetensors"}}), encoding="utf-8")
+    lm_head = (rng.standard_normal((V, H)) * 0.3).astype(np.float32)
+    lm_path = root / "lm_head.bf16"
+    f32_to_bf16_u16_np(lm_head).tofile(lm_path)
+    lm_rt = bf16_u16_to_f32_np(f32_to_bf16_u16_np(lm_head))
+    dirs = []
+    sid = 1000
+    for d in range(2):
+        dd = root / f"dump_gpu{d}"
+        dd.mkdir()
+        seqs = []
+        for _ in range(14):
+            n = int(rng.integers(40, 96))
+            prompt = int(rng.integers(8, 16))
+            mask = np.zeros(n, dtype=np.uint8)
+            mask[prompt - 1:n - 1] = 1
+            hid = (rng.standard_normal((int(mask.sum()), H)) * 0.6).astype(np.float32)
+            hid_rt = bf16_u16_to_f32_np(f32_to_bf16_u16_np(hid))
+            toks = rng.integers(1, V - 2, size=n).astype(np.int32)
+            # On-policy greedy: each next token is the target argmax of the previous scored position.
+            sc_pos = np.flatnonzero(mask)
+            toks[sc_pos + 1] = np.argmax(hid_rt @ lm_rt.T, axis=-1)
+            taps = (rng.standard_normal((n, len(layers), H)) * 0.5).astype(np.float32)
+            seqs.append({"seq_id": sid, "token_ids": toks, "scored_mask": mask, "taps": taps, "hid": hid})
+            sid += 1
+        _write_smoke_shard(dd / "shard_00000.bin", seqs, H, layers)
+        (dd / "manifest.json").write_text(json.dumps({
+            "format": "extensa_hidden_shard_v1", "mode": "prefill", "model_dir": "/models/qwen4-35b-a3b-nvfp4",
+            "lora_dir": "/models/lora", "lora_path": "/models/lora/adapter_model.safetensors", "lora_sha256": lora_sha,
+            "lora_scale": 1.0, "lora_merged_pairs": 160, "kv_mode": "int4", "ctx": 32768, "max_seq_len": 32768,
+            "total_sequences": len(seqs), "total_tokens": int(sum(len(s["token_ids"]) for s in seqs)),
+            "shards": [{"file": "shard_00000.bin"}]}), encoding="utf-8")
+        dirs.append(dd)
+    return {"drafter": drafter, "base": base, "lm_head": lm_path, "dirs": dirs}
+
+
+def smoke_train_argv(fx: dict[str, Any], out_dir: Path, global_batch: int) -> list[str]:
+    argv = []
+    for d in fx["dirs"]:
+        argv += ["--shards-dir", str(d)]
+    return argv + [
+        "--lm-head", str(fx["lm_head"]), "--base-model", str(fx["base"]), "--init-drafter", str(fx["drafter"]),
+        "--out-dir", str(out_dir), "--device", "cpu", "--no-bf16-amp", "--epochs", "2", "--global-batch",
+        str(global_batch), "--qat-frac", "0.25", "--val-frac", "0.2", "--val-every-frac", "0.5", "--max-anchors", "16",
+        "--loss-chunk", "14", "--val-anchors", "16", "--save-every-steps", "0", "--log-every", "5",
+        "--expect-lora-sha256", "ab" * 32, "--expect-kv-mode", "int4", "--lr", "2e-3", "--qat-lr-start", "1e-3",
+    ]
+
+
+def smoke_test(world: int) -> int:
+    """End-to-end CPU smoke test of the real train_main (no GPU, no real shards)."""
+    torch, _, _ = _import_torch()
+    from safetensors.torch import load_file  # type: ignore
+
+    with tempfile.TemporaryDirectory(prefix="dflash2_smoke_") as td:
+        root = Path(td)
+        fx = build_smoke_fixture(root)
+
+        # Guards: null LoRA, mismatched LoRA / KV mode, missing manifest, duplicate ids, truncated shard.
+        null_root = root / "null"
+        null_root.mkdir()
+        fx_null = build_smoke_fixture(null_root, lora_sha=None)
+        for kwargs, needle in (
+            ({"expect_lora_sha256": None, "allow_no_lora": False, "expect_kv_mode": None}, "NO LoRA"),
+        ):
+            try:
+                collect_shard_provenance(fx_null["dirs"], **kwargs)
+                raise AssertionError("null LoRA must be refused")
+            except ValueError as e:
+                assert needle in str(e), str(e)
+        assert collect_shard_provenance(fx_null["dirs"], expect_lora_sha256=None, allow_no_lora=True,
+                                        expect_kv_mode=None)["lora_sha256"] is None
+        for kwargs, needle in (
+            ({"expect_lora_sha256": "cd" * 32, "allow_no_lora": False, "expect_kv_mode": None}, "expect-lora-sha256"),
+            ({"expect_lora_sha256": None, "allow_no_lora": False, "expect_kv_mode": "int8"}, "expect-kv-mode"),
+        ):
+            try:
+                collect_shard_provenance(fx["dirs"], **kwargs)
+                raise AssertionError(f"provenance guard should fail: {needle}")
+            except ValueError as e:
+                assert needle in str(e), str(e)
+        try:
+            collect_shard_provenance([fx["dirs"][0], fx_null["dirs"][0]], expect_lora_sha256=None,
+                                     allow_no_lora=True, expect_kv_mode=None)
+            raise AssertionError("mixed LoRA dumps must be refused")
+        except ValueError as e:
+            assert "disagree on lora_sha256" in str(e), str(e)
+        try:
+            build_sequence_index([fx["dirs"][0], fx["dirs"][0]], None, 64)
+            raise AssertionError("duplicate seq ids must be refused")
+        except ValueError as e:
+            assert "duplicate seq_id" in str(e), str(e)
+        trunc = root / "trunc"
+        trunc.mkdir()
+        raw = (fx["dirs"][0] / "shard_00000.bin").read_bytes()
+        (trunc / "shard_00000.bin").write_bytes(raw[:-7])
+        try:
+            build_sequence_index([trunc], None, 64)
+            raise AssertionError("truncated shard must be refused")
+        except ValueError as e:
+            assert "truncated" in str(e) or "walked" in str(e), str(e)
+
+        # Index + random access round-trip and deterministic split.
+        idx = build_sequence_index(fx["dirs"], [19, 23, 27, 31, 35], 64)
+        assert len(idx.entries) == 28
+        seq_a = read_indexed_sequence(idx, idx.entries[17])
+        seq_b = [s for s in iter_shard_sequences(fx["dirs"][1] / "shard_00000.bin")][3]
+        assert seq_a.seq_id == seq_b.seq_id and np.array_equal(seq_a.token_ids, seq_b.token_ids)
+        comp = build_torch_components()
+        dec = comp["seq_taps_to_device"](seq_a, seq_a.tap_span_len, torch.device("cpu")).numpy()
+        assert np.allclose(dec, seq_b.taps_f32, atol=1e-6), "device FP8 tap decode must match the NumPy LUT"
+        tr, va = split_train_val(idx.entries, 0.2, 0)
+        tr2, va2 = split_train_val(list(reversed(idx.entries)), 0.2, 0)
+        assert {e.seq_id for e in va} == {e.seq_id for e in va2} and va and tr
+        assert not ({e.seq_id for e in tr} & {e.seq_id for e in va})
+
+        # Verify-window simulators against hand-computed cases.
+        assert sim_quantize_all_vram_width(2, 8) == 3 and sim_quantize_all_vram_width(6, 8) == 8
+        assert sim_causal_trim_mode2([0.99] * 7) == 8
+        assert sim_causal_trim_mode2([0.1] * 7) == 3  # kmin=2 drafts -> V=3
+        assert sim_choose_verify_window_mode0([0.99] * 7, SIM_COST_DEFAULTS) == 8
+        assert sim_choose_verify_window_mode0([0.02] * 7, SIM_COST_DEFAULTS) == 3
+        s = new_val_sums()
+        tgt = np.array([[1, 2, 3, 4, 5, 6, 7]])
+        accumulate_val_block(s, np.array([[1, 2, 3, 9, 5, 6, 7]]), tgt, tgt, np.full((1, 7), 0.9),
+                             np.full((1, 7), 0.9), SIM_COST_DEFAULTS, 0.22)
+        f = finalize_val_sums(s)
+        assert f["tok_per_round_b8"] == 4.0 and f["slot_cond_greedy_acc"][:4] == [1.0, 1.0, 1.0, 0.0], f
+        assert f["slot_cond_events"] == [1, 1, 1, 1, 0, 0, 0], f
+
+        # LR schedule: warmup, BF16 cosine to qat_lr_start, QAT cosine to qat_lr_end.
+        kw = dict(total_steps=100, warmup_steps=4, qat_start_step=82, lr=4.5e-5, qat_lr_start=1e-5, qat_lr_end=1e-6)
+        assert abs(lr_at_step(0, **kw) - 4.5e-5 / 4) < 1e-12 and abs(lr_at_step(4, **kw) - 4.5e-5) < 1e-12
+        assert abs(lr_at_step(82, **kw) - 1e-5) < 1e-12 and abs(lr_at_step(100, **kw) - 1e-6) < 1e-9
+        assert lr_at_step(81, **kw) > 1e-5
+
+        # Full single-process run through the real CLI entry point.
+        out1 = root / "out_w1"
+        rc = main(smoke_train_argv(fx, out1, 2))
+        assert rc == 0, rc
+        summ = json.loads((out1 / "val_summary.json").read_text())
+        for key in ("step0_init", "bf16_pre_qat_ema", "qat_final", "qat_final_ema"):
+            assert key in summ["results"] and summ["results"][key]["full_window_anchors"] > 0, (key, summ)
+        assert summ["winner"] in ("bf16_pre_qat_ema", "qat_final", "qat_final_ema"), summ["winner"]
+        assert summ["lora_sha256"] == "ab" * 32 and len(summ["history"]) >= 1
+        names = set(expected_dflash2_tensor_names(5))
+        for ck in ("ckpt-final", "ckpt-ema", "ckpt-pre-qat"):
+            sd = load_file(str(out1 / ck / "model.safetensors"))
+            assert set(sd) == names and all(v.dtype == torch.bfloat16 for v in sd.values()), ck
+            meta = json.loads((out1 / ck / "checkpoint_state.json").read_text())
+            assert meta["lora_sha256"] == "ab" * 32
+        init_sd = load_file(str(fx["drafter"] / "model.safetensors"))
+        fin_sd = load_file(str(out1 / "ckpt-final" / "model.safetensors"))
+        assert any(not torch.equal(init_sd[k], fin_sd[k]) for k in names), "training must change the weights"
+        man = json.loads((out1 / "manifest.json").read_text())
+        assert man["qat_steps"] >= 1 and man["run"]["grad_accum_per_rank"] == 2
+
+        if world > 1:
+            import subprocess
+
+            try:
+                import torch.distributed as _dist  # noqa: F401
+                has_dist = _dist.is_available()
+            except ImportError:
+                has_dist = False
+            if not has_dist:
+                print("[smoke] torch.distributed unavailable; skipping multi-process check")
+            else:
+                out2 = root / "out_w2"
+                cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={world}",
+                       str(Path(__file__).resolve())] + smoke_train_argv(fx, out2, 2)
+                env = dict(os.environ, OMP_NUM_THREADS="1")
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+                if proc.returncode != 0:
+                    print(proc.stdout[-4000:], proc.stderr[-4000:])
+                    raise AssertionError(f"torchrun world={world} exited {proc.returncode}")
+                summ2 = json.loads((out2 / "val_summary.json").read_text())
+                man2 = json.loads((out2 / "manifest.json").read_text())
+                assert man2["run"]["world_size"] == world and man2["run"]["grad_accum_per_rank"] == 2 // world
+                assert man2["optimizer_steps"] == man["optimizer_steps"], (man2["optimizer_steps"], man["optimizer_steps"])
+                # Same global batch => same sequences per step and per-sequence RNG => same training.
+                assert summ2["results"]["step0_init"] == {**summ["results"]["step0_init"],
+                                                          "sec": summ2["results"]["step0_init"]["sec"]}
+                sd1 = load_file(str(out1 / "ckpt-final" / "model.safetensors"))
+                sd2 = load_file(str(out2 / "ckpt-final" / "model.safetensors"))
+                worst = max(float((sd1[k].float() - sd2[k].float()).abs().max()) for k in names)
+                assert worst < 5e-3, f"world={world} weights diverge from world=1 (max abs diff {worst})"
+                print(f"[smoke] torchrun world={world} matches world=1 (max abs weight diff {worst:.2e})")
+    print("PASS: train_dflash2_local --smoke-test (guards, index/split, simulators, LR schedule, "
+          f"train+QAT+val+export{', multi-process equivalence' if world > 1 else ''})")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--shards-dir", type=Path, default=None, help="Directory of EXTHID01 shards from extensa dump-hidden")
+    ap.add_argument("--shards-dir", type=Path, action="append", default=None,
+                    help="dump-hidden output dir with manifest.json (repeat once per parallel dump)")
     ap.add_argument("--lm-head", type=Path, default=None, help="Q6_32-dequantized lm_head.bf16 exported by dump-hidden")
     ap.add_argument("--base-model", type=Path, default=None, help="Base Qwen4-35B-A3B model dir (for embed_tokens.weight)")
     ap.add_argument("--init-drafter", type=Path, default=None, help="Warm-start B=8 DFlash2 dir (incoai / RadixArk)")
-    ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for checkpoints & metrics.jsonl")
-    ap.add_argument("--device", default="", help="Torch device (default: cuda if available else cpu)")
-    ap.add_argument("--epochs", type=float, default=2.0, help="Total training epochs (default 2.0)")
-    ap.add_argument("--qat-start-epoch", type=float, default=1.4, help="Epoch to save pre-QAT BF16 snapshot & enable NVFP4 4/6 QAT (default 1.4)")
-    ap.add_argument("--qat-skip-sensitive", action="store_true", help="Exclude sel_h and conv kernel_projection from NVFP4 QAT")
-    ap.add_argument("--lr", type=float, default=4e-5, help="Peak pre-QAT learning rate (default 4e-5)")
-    ap.add_argument("--qat-lr-start", type=float, default=1e-5, help="QAT starting LR (default 1e-5)")
-    ap.add_argument("--qat-lr-end", type=float, default=1e-6, help="QAT final cosine LR (default 1e-6)")
-    ap.add_argument("--warmup-frac", type=float, default=0.05, help="Linear warmup fraction (default 0.05)")
-    ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--anchor-pull", type=float, default=1.5, help="L2 pull toward warm-start weights (default 1.5)")
-    ap.add_argument("--ema-decay", type=float, default=0.995, help="EMA decay during QAT phase (default 0.995)")
-    ap.add_argument("--grad-accum", type=int, default=4, help="Sequences per optimizer step (default 4)")
+    ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for checkpoints & metrics")
+    ap.add_argument("--device", default="", help="Torch device for single-process runs (torchrun uses cuda:LOCAL_RANK)")
+    ap.add_argument("--epochs", type=float, default=1.0, help="Training epochs over the train split (default 1.0)")
+    ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on optimizer steps (0 = no cap)")
+    ap.add_argument("--global-batch", type=int, default=32,
+                    help="Sequences per optimizer step across ALL ranks (default 32; per-rank accum = global / world)")
+    ap.add_argument("--qat-frac", type=float, default=0.18,
+                    help="Final fraction of steps trained with NVFP4 4/6 QAT STE (default 0.18; 0 disables)")
+    ap.add_argument("--qat-skip-sensitive", action="store_true", help="Exclude sel_h and conv kernel_projection from QAT")
+    ap.add_argument("--lr", type=float, default=4.5e-5, help="Peak BF16-phase learning rate (default 4.5e-5)")
+    ap.add_argument("--qat-lr-start", type=float, default=1e-5, help="LR at QAT start (default 1e-5)")
+    ap.add_argument("--qat-lr-end", type=float, default=1e-6, help="Final QAT LR (default 1e-6)")
+    ap.add_argument("--warmup-frac", type=float, default=0.04, help="Linear warmup fraction of all steps (default 0.04)")
+    ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay on linear matrices (default 0.01)")
+    ap.add_argument("--codebook-lr-scale", type=float, default=0.25, help="LR multiplier for selector codebooks (default 0.25)")
+    ap.add_argument("--anchor-pull", type=float, default=0.0, help="Proximal pull toward init weights (default 0.0 = off)")
+    ap.add_argument("--ema-decay", type=float, default=0.995, help="EMA decay (default 0.995)")
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--max-anchors", type=int, default=512, help="Max anchors sampled per sequence (default 512)")
-    ap.add_argument("--gamma", type=float, default=7.0, help="Slot decay gamma for B=8 (default 7.0)")
+    ap.add_argument("--slot-gamma", "--gamma", dest="slot_gamma", type=float, default=12.0,
+                    help="Slot weight decay exp(-j/gamma); larger keeps deep slots 5-7 trained (default 12)")
     ap.add_argument("--selector-weight", type=float, default=1.0, help="Weight on soft selector KL (default 1.0)")
-    ap.add_argument("--loss-chunk", type=int, default=512, help="Vocab loss chunk rows (default 512)")
+    ap.add_argument("--eal-weight", type=float, default=0.45, help="Light WTV+EAL weight (default 0.45; 0 disables)")
+    ap.add_argument("--eal-warmup-frac", type=float, default=0.20, help="Linear ramp of the EAL weight (default 0.20)")
+    ap.add_argument("--chain-anchor-frac", type=float, default=0.50, help="Fraction of anchors in consecutive chains")
+    ap.add_argument("--pred-sample-prob", type=float, default=0.25, help="Scheduled predecessor sampling prob (default 0.25)")
+    ap.add_argument("--loss-chunk", type=int, default=512, help="Vocab loss chunk rows, whole anchors (default 512)")
+    ap.add_argument("--no-bf16-amp", action="store_true", help="Disable CUDA BF16 autocast")
+    ap.add_argument("--save-every-steps", type=int, default=250, help="Periodic EMA crash-save interval (0 disables)")
+    ap.add_argument("--expect-lora-sha256", type=str, default=None, help="Require every manifest lora_sha256 to match")
+    ap.add_argument("--allow-no-lora", action="store_true", help="Permit dumps made WITHOUT a LoRA (base-model drafter)")
+    ap.add_argument("--expect-kv-mode", choices=["int8", "int4"], default=None, help="Require every manifest kv_mode")
+    ap.add_argument("--parity-report", type=Path, default=None, help="Passing verify_dump_hidden_parity.py JSON report")
+    ap.add_argument("--require-parity-receipt", action="store_true", help="Refuse to train without a passing parity report")
+    ap.add_argument("--val-frac", type=float, default=0.025, help="Held-out fraction by sequence id (default 0.025)")
+    ap.add_argument("--val-max-seqs", type=int, default=384, help="Cap on held-out sequences evaluated (default 384)")
+    ap.add_argument("--val-anchors", type=int, default=64, help="Anchors per held-out sequence (default 64)")
+    ap.add_argument("--val-every-frac", type=float, default=0.2, help="Validate the EMA every this fraction (default 0.2)")
+    ap.add_argument("--sim-verify-fixed-ms", type=float, default=SIM_COST_DEFAULTS["verify_fixed_ms"])
+    ap.add_argument("--sim-draft-overhead-ms", type=float, default=SIM_COST_DEFAULTS["draft_overhead_ms"])
+    ap.add_argument("--sim-verify-var-ms", type=float, default=SIM_COST_DEFAULTS["verify_var_ms"])
+    ap.add_argument("--sim-trim-tau", type=float, default=0.22, help="Mode-2 greedy causal trim tau (default 0.22)")
+    ap.add_argument("--prefetch", type=int, default=2, help="Background sequence reader threads (default 2)")
+    ap.add_argument("--dist-timeout-min", type=int, default=30, help="torch.distributed collective timeout (minutes)")
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--self-test", action="store_true", help="Run built-in CPU self-test")
-    args = ap.parse_args()
+    ap.add_argument("--self-test", action="store_true", help="Run the built-in unit self-test")
+    ap.add_argument("--smoke-test", action="store_true", help="Run the end-to-end CPU smoke test (needs torch)")
+    ap.add_argument("--smoke-world", type=int, default=2, help="Processes for the smoke test torchrun check (1 skips)")
+    return ap
 
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
-
-    missing = [
-        flag
-        for flag, val in (
-            ("--shards-dir", args.shards_dir),
-            ("--lm-head", args.lm_head),
-            ("--base-model", args.base_model),
-            ("--init-drafter", args.init_drafter),
-            ("--out-dir", args.out_dir),
-        )
-        if val is None
-    ]
+    if args.smoke_test:
+        return smoke_test(args.smoke_world)
+    missing = [flag for flag, val in (("--shards-dir", args.shards_dir), ("--lm-head", args.lm_head),
+                                      ("--base-model", args.base_model), ("--init-drafter", args.init_drafter),
+                                      ("--out-dir", args.out_dir)) if not val]
     if missing:
         ap.error("missing required arguments: " + ", ".join(missing))
+    if not 0.0 <= args.qat_frac < 1.0:
+        ap.error("--qat-frac must be in [0, 1)")
+    if args.prefetch < 1 or args.global_batch < 1:
+        ap.error("--prefetch and --global-batch must be >= 1")
     return train_main(args)
 
 
