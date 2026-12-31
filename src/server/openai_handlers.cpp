@@ -107,24 +107,26 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
                                         bool use_max_output_tokens_key,
                                         uint32_t& out_max_tokens,
                                         SamplingParams& out_sampling,
-                                        std::string& err) {
+                                        std::string& err,
+                                        std::string& err_param) {
     out_max_tokens = cfg.default_max_tokens;
     const json::Value* mt = nullptr;
-    if (use_max_output_tokens_key) {
-        mt = root.get("max_output_tokens");
-        if (!mt || mt->is_null()) mt = root.get("max_tokens");
-    } else {
-        mt = root.get("max_completion_tokens");
-        if (!mt || mt->is_null()) mt = root.get("max_tokens");
+    const char* mt_param = use_max_output_tokens_key ? "max_output_tokens" : "max_completion_tokens";
+    mt = root.get(mt_param);
+    if (!mt || mt->is_null()) {
+        mt = root.get("max_tokens");
+        mt_param = "max_tokens";
     }
     if (mt && !mt->is_null()) {
         if (!mt->is_int()) {
             err = "max_tokens must be a positive integer";
+            err_param = mt_param;
             return false;
         }
         const int64_t v = mt->as_i64(-1);
         if (v <= 0) {
             err = "max_tokens must be a positive integer";
+            err_param = mt_param;
             return false;
         }
         out_max_tokens = static_cast<uint32_t>(
@@ -138,43 +140,51 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
     out_sampling.repetition_penalty = 1.0f;
 
     if (const auto* t = root.get("temperature"); t && !t->is_null()) {
-        if (!t->is_number()) { err = "temperature must be a number"; return false; }
+        if (!t->is_number()) { err = "temperature must be a number"; err_param = "temperature"; return false; }
         const double tv = t->as_f64(-1.0);
         if (!std::isfinite(tv) || tv < 0.0) {
             err = "temperature must be a finite number >= 0";
+            err_param = "temperature";
             return false;
         }
         out_sampling.temperature = static_cast<float>(tv);
     }
     if (const auto* tp = root.get("top_p"); tp && !tp->is_null()) {
-        if (!tp->is_number()) { err = "top_p must be a number"; return false; }
+        if (!tp->is_number()) { err = "top_p must be a number"; err_param = "top_p"; return false; }
         const double tpv = tp->as_f64(-1.0);
         if (!std::isfinite(tpv) || tpv <= 0.0 || tpv > 1.0) {
             err = "top_p must be a finite number in (0, 1]";
+            err_param = "top_p";
             return false;
         }
         out_sampling.top_p = static_cast<float>(tpv);
     }
     if (const auto* tk = root.get("top_k"); tk && !tk->is_null()) {
-        if (!tk->is_number()) { err = "top_k must be a number"; return false; }
+        if (!tk->is_number()) { err = "top_k must be a number"; err_param = "top_k"; return false; }
         const int64_t tkv = tk->as_i64(-1);
         if (tkv < 0 || tkv > std::numeric_limits<int32_t>::max()) {
             err = "top_k must be a non-negative integer";
+            err_param = "top_k";
             return false;
         }
         out_sampling.top_k = static_cast<int32_t>(tkv);
     }
     if (const auto* rp = root.get("repetition_penalty"); rp && !rp->is_null()) {
-        if (!rp->is_number()) { err = "repetition_penalty must be a number"; return false; }
+        if (!rp->is_number()) {
+            err = "repetition_penalty must be a number";
+            err_param = "repetition_penalty";
+            return false;
+        }
         const double rpv = rp->as_f64(-1.0);
         if (!std::isfinite(rpv) || rpv <= 0.0) {
             err = "repetition_penalty must be a finite number > 0";
+            err_param = "repetition_penalty";
             return false;
         }
         out_sampling.repetition_penalty = static_cast<float>(rpv);
     }
     if (const auto* sd = root.get("seed"); sd && !sd->is_null()) {
-        if (!sd->is_number()) { err = "seed must be an integer"; return false; }
+        if (!sd->is_number()) { err = "seed must be an integer"; err_param = "seed"; return false; }
         out_sampling.seed = static_cast<uint64_t>(sd->as_i64(0));
     }
     return true;
@@ -183,11 +193,13 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
 bool parse_optional_thinking_budget(const json::Value& root,
                                     bool check_reasoning_obj,
                                     std::optional<uint32_t>& out_budget,
-                                    std::string& err) {
+                                    std::string& err,
+                                    std::string& err_param) {
     auto parse_field = [&](const json::Value* v, const char* name) -> bool {
         if (!v || v->is_null()) return true;
         if (!v->is_int() || v->as_i64(-1) < 0) {
             err = std::string(name) + " must be a non-negative integer";
+            err_param = name;
             return false;
         }
         out_budget = static_cast<uint32_t>(
@@ -314,7 +326,7 @@ void handle_chat_completions(InferenceSocket fd,
     const auto* msgs_val = root.get("messages");
     if (!msgs_val || !msgs_val->is_array() || msgs_val->as_array().empty()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                            "invalid_request_error", "messages array is required", cfg.cors_origin);
+                            "invalid_request_error", "messages array is required", cfg.cors_origin, "messages");
         return;
     }
 
@@ -401,11 +413,11 @@ void handle_chat_completions(InferenceSocket fd,
     const auto* stream_v = root.get("stream");
     const bool stream = stream_v ? stream_v->as_bool(false) : false;
     {
-        std::string samp_err;
+        std::string samp_err, samp_param;
         if (!parse_and_validate_openai_sampling(root, cfg, /*use_max_output_tokens_key=*/false,
-                                                gen.max_tokens, gen.sampling, samp_err)) {
+                                                gen.max_tokens, gen.sampling, samp_err, samp_param)) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", samp_err, cfg.cors_origin);
+                                "invalid_request_error", samp_err, cfg.cors_origin, samp_param);
             return;
         }
     }
@@ -440,10 +452,11 @@ void handle_chat_completions(InferenceSocket fd,
         }
     }
     {
-        std::string budget_err;
-        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/false, gen.max_thinking_tokens, budget_err)) {
+        std::string budget_err, budget_param;
+        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/false, gen.max_thinking_tokens, budget_err,
+                                            budget_param)) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", budget_err, cfg.cors_origin);
+                                "invalid_request_error", budget_err, cfg.cors_origin, budget_param);
             return;
         }
     }
@@ -458,7 +471,7 @@ void handle_chat_completions(InferenceSocket fd,
     if (const auto* tl = root.get("tools"); tl && !tl->is_null()) {
         if (!tl->is_array()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "tools must be an array", cfg.cors_origin);
+                                "invalid_request_error", "tools must be an array", cfg.cors_origin, "tools");
             return;
         }
         if (!tl->as_array().empty()) {
@@ -547,7 +560,7 @@ void handle_chat_completions(InferenceSocket fd,
         if (!ptc->is_bool()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", "parallel_tool_calls must be a boolean",
-                                cfg.cors_origin);
+                                cfg.cors_origin, "parallel_tool_calls");
             return;
         }
         tc_spec.disable_parallel = !ptc->as_bool();
@@ -823,7 +836,7 @@ void handle_openai_responses(InferenceSocket fd,
     if (const auto* inst = root.get("instructions"); inst && !inst->is_null()) {
         if (!inst->is_string()) {
             send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
-                                "instructions must be a string", cfg.cors_origin);
+                                "instructions must be a string", cfg.cors_origin, "instructions");
             return;
         }
         if (!inst->as_string().empty()) {
@@ -837,7 +850,7 @@ void handle_openai_responses(InferenceSocket fd,
     const auto* inp = root.get("input");
     if (!inp || inp->is_null()) {
         send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
-                            "input is required", cfg.cors_origin);
+                            "input is required", cfg.cors_origin, "input");
         return;
     }
     if (inp->is_string()) {
@@ -968,7 +981,7 @@ void handle_openai_responses(InferenceSocket fd,
         }
     } else {
         send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
-                            "input must be a string or array", cfg.cors_origin);
+                            "input must be a string or array", cfg.cors_origin, "input");
         return;
     }
     if (gen.messages.empty()) {
@@ -988,10 +1001,11 @@ void handle_openai_responses(InferenceSocket fd,
     const auto* stream_v = root.get("stream");
     const bool stream = stream_v ? stream_v->as_bool(false) : false;
     {
-        std::string samp_err;
+        std::string samp_err, samp_param;
         if (!parse_and_validate_openai_sampling(root, cfg, /*use_max_output_tokens_key=*/true,
-                                                gen.max_tokens, gen.sampling, samp_err)) {
-            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", samp_err, cfg.cors_origin);
+                                                gen.max_tokens, gen.sampling, samp_err, samp_param)) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", samp_err, cfg.cors_origin,
+                                samp_param);
             return;
         }
     }
@@ -1010,9 +1024,11 @@ void handle_openai_responses(InferenceSocket fd,
         }
     }
     {
-        std::string budget_err;
-        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/true, gen.max_thinking_tokens, budget_err)) {
-            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", budget_err, cfg.cors_origin);
+        std::string budget_err, budget_param;
+        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/true, gen.max_thinking_tokens, budget_err,
+                                            budget_param)) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", budget_err, cfg.cors_origin,
+                                budget_param);
             return;
         }
     }
@@ -1027,7 +1043,7 @@ void handle_openai_responses(InferenceSocket fd,
     if (const auto* tl = root.get("tools"); tl && !tl->is_null()) {
         if (!tl->is_array()) {
             send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
-                                "tools must be an array", cfg.cors_origin);
+                                "tools must be an array", cfg.cors_origin, "tools");
             return;
         }
         if (!tl->as_array().empty()) {

@@ -46,13 +46,17 @@ bool send_str(socket_t fd, std::string_view s);
 void send_json_response(socket_t fd, int status, const char* status_text, const std::string& body,
                         std::string_view cors_origin = {});
 
+// `param`/`code` are OpenAI-only structured error fields (empty = JSON null).
+// Anthropic, Gemini, and Responses `response.failed` shapes ignore them.
 void send_error_response(socket_t fd,
                          bool anthropic_format,
                          int status,
                          const char* status_text,
                          std::string_view err_type,
                          std::string_view msg,
-                         std::string_view cors_origin);
+                         std::string_view cors_origin,
+                         std::string_view param = {},
+                         std::string_view code = {});
 
 void send_error_response(InferenceSocket client,
                          bool anthropic,
@@ -60,7 +64,9 @@ void send_error_response(InferenceSocket client,
                          const char* status_text,
                          std::string_view type,
                          std::string_view msg,
-                         std::string_view cors_origin);
+                         std::string_view cors_origin,
+                         std::string_view param = {},
+                         std::string_view code = {});
 
 std::string sse_response_headers(std::string_view cors_origin);
 bool send_chunked_frame(socket_t fd, std::string_view payload);

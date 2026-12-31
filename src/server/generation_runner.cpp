@@ -1308,7 +1308,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
             const double asked = mib ? mib->as_f64(-1) : -1;
             if (!(asked >= 0 && asked <= 1 << 20)) {
                 send_error_response(cfd, false, 400, "Bad Request", "invalid_request_error",
-                                    "lend_mib must be a number of MiB", cfg.cors_origin);
+                                    "lend_mib must be a number of MiB", cfg.cors_origin, "lend_mib");
             } else {
                 last_activity = Clock::now();
                 const uint64_t bytes = static_cast<uint64_t>(asked) << 20;

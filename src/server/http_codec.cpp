@@ -405,20 +405,30 @@ void send_json_response(socket_t fd, int status, const char* status_text, const 
     send_str(fd, body);
 }
 
+static std::string format_openai_error(std::string_view err_type,
+                                       std::string_view msg,
+                                       std::string_view param,
+                                       std::string_view code) {
+    const auto field = [](std::string_view value) {
+        return value.empty() ? std::string("null") : "\"" + json_escape(value) + "\"";
+    };
+    return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" + json_escape(err_type) +
+           "\",\"param\":" + field(param) + ",\"code\":" + field(code) + "}}";
+}
+
 void send_error_response(socket_t fd,
                          bool anthropic_format,
                          int status,
                          const char* status_text,
                          std::string_view err_type,
                          std::string_view msg,
-                         std::string_view cors_origin) {
+                         std::string_view cors_origin,
+                         std::string_view param,
+                         std::string_view code) {
     if (anthropic_format) {
         send_json_response(fd, status, status_text, format_anthropic_error(err_type, msg), cors_origin);
     } else {
-        const std::string body =
-            "{\"error\":{\"message\":\"" + json_escape(msg) +
-            "\",\"type\":\"" + json_escape(err_type) + "\"}}";
-        send_json_response(fd, status, status_text, body, cors_origin);
+        send_json_response(fd, status, status_text, format_openai_error(err_type, msg, param, code), cors_origin);
     }
 }
 
@@ -428,7 +438,9 @@ void send_error_response(InferenceSocket client,
                          const char* status_text,
                          std::string_view type,
                          std::string_view msg,
-                         std::string_view cors_origin) {
+                         std::string_view cors_origin,
+                         std::string_view param,
+                         std::string_view code) {
     if (client.gemini) {
         const auto body = format_gemini_error(status, msg);
         if (!client.sse_open) send_json_response(client.fd, status, status_text, body, cors_origin);
@@ -436,7 +448,7 @@ void send_error_response(InferenceSocket client,
         return;
     }
     if (!client.sse_open) {
-        send_error_response(client.fd, anthropic, status, status_text, type, msg, cors_origin);
+        send_error_response(client.fd, anthropic, status, status_text, type, msg, cors_origin, param, code);
         return;
     }
     if (anthropic) {
@@ -446,8 +458,7 @@ void send_error_response(InferenceSocket client,
                                    "{\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"" +
                                    json_escape(type) + "\",\"message\":\"" + json_escape(msg) + "\"}}}\n\n");
     } else {
-        send_sse_chunk(client, "{\"error\":{\"message\":\"" + json_escape(msg) +
-                               "\",\"type\":\"" + json_escape(type) + "\"}}");
+        send_sse_chunk(client, format_openai_error(type, msg, param, code));
         send_sse_done(client);
         return;
     }

@@ -856,6 +856,15 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     const auto rejected = parse_sse(send_loopback_http(port, raw_request(invalid)), invalid.name);
     EXTENSA_ASSERT(rejected.size() >= 2 && rejected.back().second == "[DONE]");
     EXTENSA_ASSERT(rejected[rejected.size() - 2].second.find("invalid_request_error") != std::string::npos);
+    {
+        // Chat-completions SSE errors carry the OpenAI param/code fields.
+        const auto err = extensa::json::parse(rejected[rejected.size() - 2].second);
+        EXTENSA_ASSERT(err.ok && err.value.get("error") &&
+                       err.value.get("error")->get("message")->as_string() == "messages array is required" &&
+                       err.value.get("error")->get("type")->as_string() == "invalid_request_error" &&
+                       err.value.get("error")->get("param")->as_string() == "messages" &&
+                       err.value.get("error")->get("code")->is_null());
+    }
 
     // 1. Keepalives arrive before the first data frame during a slow prefill and never split a JSON frame.
     for (const auto& pr : protos) {
@@ -1620,7 +1629,9 @@ void test_server_security_and_protocols() {
         {
             const auto unauthorized = gemini("?key=wrong", "", false);
             EXTENSA_ASSERT(unauthorized.find("401 Unauthorized") != std::string::npos &&
-                           unauthorized.find("UNAUTHENTICATED") != std::string::npos);
+                           unauthorized.find("UNAUTHENTICATED") != std::string::npos &&
+                           unauthorized.find("\"param\"") == std::string::npos &&
+                           unauthorized.find("invalid_api_key") == std::string::npos);
             const auto models = extensa::json::parse(http_body_of(gemini("")));
             EXTENSA_ASSERT(models.ok && models.value.get("models")->as_array()[0].get("name")->as_string() ==
                            "models/" + cfg.model_id);
@@ -1738,6 +1749,48 @@ void test_server_security_and_protocols() {
             const std::string r_bad = send_loopback_http(
                 port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\nConnection: close\r\n\r\n");
             EXTENSA_ASSERT(http_headers_of(r_bad).find("401 Unauthorized") != std::string::npos);
+            {
+                const auto err = extensa::json::parse(http_body_of(r_bad));
+                EXTENSA_ASSERT(err.ok && err.value.get("error") &&
+                               err.value.get("error")->get("message")->as_string() ==
+                                   "invalid or missing API key" &&
+                               err.value.get("error")->get("type")->as_string() == "authentication_error" &&
+                               err.value.get("error")->get("param")->is_null() &&
+                               err.value.get("error")->get("code")->as_string() == "invalid_api_key");
+            }
+            // Anthropic auth errors keep the Anthropic shape (no param/code).
+            const std::string r_anthropic_bad = send_loopback_http(
+                port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\n"
+                      "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            EXTENSA_ASSERT(http_headers_of(r_anthropic_bad).find("401 Unauthorized") != std::string::npos &&
+                           r_anthropic_bad.find("\"param\"") == std::string::npos &&
+                           r_anthropic_bad.find("invalid_api_key") == std::string::npos);
+            // Unknown OpenAI route: param/code present but null.
+            const std::string r_404 = send_loopback_http(
+                port, "GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r_404).find("404 Not Found") != std::string::npos);
+            {
+                const auto err = extensa::json::parse(http_body_of(r_404));
+                EXTENSA_ASSERT(err.ok && err.value.get("error") &&
+                               err.value.get("error")->get("type")->as_string() == "not_found_error" &&
+                               err.value.get("error")->get("param")->is_null() &&
+                               err.value.get("error")->get("code")->is_null());
+            }
+            // Sampling validation names the offending parameter.
+            const std::string bad_temp_body =
+                R"({"model":"m","temperature":-1,"messages":[{"role":"user","content":"hi"}]})";
+            const std::string r_temp = send_loopback_http(
+                port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(bad_temp_body.size()) + "\r\nConnection: close\r\n\r\n" + bad_temp_body);
+            EXTENSA_ASSERT(http_headers_of(r_temp).find("400 Bad Request") != std::string::npos);
+            {
+                const auto err = extensa::json::parse(http_body_of(r_temp));
+                EXTENSA_ASSERT(err.ok && err.value.get("error") &&
+                               err.value.get("error")->get("type")->as_string() == "invalid_request_error" &&
+                               err.value.get("error")->get("param")->as_string() == "temperature" &&
+                               err.value.get("error")->get("code")->is_null());
+            }
 
             const std::string r_k1 = send_loopback_http(
                 port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer key-one\r\nConnection: close\r\n\r\n");
