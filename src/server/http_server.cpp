@@ -326,6 +326,7 @@ int run_openai_server(const ServerHooks& hooks,
     constexpr size_t kReaderThreads = 4u;
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
     BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections);
+    LingeringCloser closer;
     struct StopWakeGuard {
         StopWakeGuard(BoundedQueue<socket_t>& ioq, BoundedQueue<ParsedWorkItem>& gpuq, socket_t listen_fd) {
             std::lock_guard<std::mutex> lk(g_stop_wake_mu);
@@ -388,7 +389,7 @@ int run_openai_server(const ServerHooks& hooks,
                 compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 200);
                 send_error_response(cfd, /*anthropic_format=*/false, 503, "Service Unavailable",
                                     "overloaded_error", "server connection queue full", cfg.cors_origin);
-                compat::close_socket(cfd);
+                closer.finish(cfd);
                 continue;
             }
             if (pst == BoundedQueue<socket_t>::PushStatus::Closed) {
@@ -425,14 +426,14 @@ int run_openai_server(const ServerHooks& hooks,
                 if (rst == HttpReadStatus::Forbidden) {
                     send_error_response(client, is_anthropic_path, 403, "Forbidden",
                                         "permission_error", "invalid loopback Host", cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::Unauthorized) {
                     send_error_response(client, is_anthropic_path, 401, "Unauthorized",
                                         "authentication_error", "invalid or missing API key", cfg.cors_origin,
                                         /*param=*/{}, /*code=*/"invalid_api_key");
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::PayloadTooLarge) {
@@ -440,7 +441,7 @@ int run_openai_server(const ServerHooks& hooks,
                                         is_anthropic_path ? "request_too_large" : "invalid_request_error",
                                         read_err.empty() ? "request body exceeds maximum allowed size" : read_err,
                                         cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::RequestTimeout) {
@@ -448,7 +449,7 @@ int run_openai_server(const ServerHooks& hooks,
                                         "timeout_error",
                                         read_err.empty() ? "request timed out" : read_err,
                                         cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::BadRequest) {
@@ -456,7 +457,7 @@ int run_openai_server(const ServerHooks& hooks,
                                         "invalid_request_error",
                                         read_err.empty() ? "malformed HTTP request" : read_err,
                                         cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (rst != HttpReadStatus::Ok) {
@@ -467,7 +468,7 @@ int run_openai_server(const ServerHooks& hooks,
                 // Fast-path non-GPU endpoints directly in reader thread (never blocked by long prefills!)
                 if (req.method == "OPTIONS") {
                     send_json_response(cfd, 200, "OK", "{}", cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
@@ -487,33 +488,33 @@ int run_openai_server(const ServerHooks& hooks,
                                                "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
                                            cfg.cors_origin);
                     }
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (req.method == "GET" && req.path == "/v1/models") {
                     handle_openai_models(cfd, metrics, cfg);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
                     handle_anthropic_count_tokens(cfd, req.body, tokenizer, cfg);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (req.method == "GET" && req.path == "/metrics") {
                     const auto snapshot = metrics.snapshot.load(std::memory_order_acquire);
                     send_json_response(cfd, snapshot->status, snapshot->reason, snapshot->body, cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (route == GeminiRoute::List || route == GeminiRoute::Get) {
                     handle_gemini_models(cfd, route, req, cfg);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 if (route == GeminiRoute::Count) {
                     handle_gemini_count(cfd, req.body, tokenizer, cfg);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
                 const bool is_gpu_route = route == GeminiRoute::Generate || route == GeminiRoute::Stream ||
@@ -524,7 +525,7 @@ int run_openai_server(const ServerHooks& hooks,
                 if (!is_gpu_route) {
                     send_error_response(client, is_anthropic_path, 404, "Not Found",
                                         "not_found_error", "not found", cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                     continue;
                 }
 
@@ -532,7 +533,7 @@ int run_openai_server(const ServerHooks& hooks,
                 if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Full) {
                     send_error_response(client, is_anthropic_path, 503, "Service Unavailable",
                                         "overloaded_error", "server request queue full", cfg.cors_origin);
-                    compat::close_socket(cfd);
+                    closer.finish(cfd);
                 } else if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Closed) {
                     compat::close_socket(cfd);
                 }
@@ -552,7 +553,7 @@ int run_openai_server(const ServerHooks& hooks,
     sd_notify_state("READY=1");
 
     const bool teardown_ready =
-        run_gpu_worker_loop(hooks, tokenizer, cfg, gpu_queue, metrics, power_state, notify_stopping);
+        run_gpu_worker_loop(hooks, tokenizer, cfg, gpu_queue, metrics, power_state, closer, notify_stopping);
 
     g_stop.store(true, std::memory_order_release);
     stop_wake_guard.reset();
@@ -565,6 +566,7 @@ int run_openai_server(const ServerHooks& hooks,
     }
     io_queue.drain([](socket_t& fd) { compat::close_socket(fd); });
     gpu_queue.drain([](ParsedWorkItem& it) { compat::close_socket(it.fd); });
+    closer.stop();
     if (!teardown_ready) {
         err = "failed to reset dirty engine before shutdown";
         return 1;
